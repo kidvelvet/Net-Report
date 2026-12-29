@@ -1146,16 +1146,15 @@ final class NetSession {
     }
 
     /// The directory's entry for an operator, to be edited as a whole.
-    func operatorToEdit(_ call: String) -> UserEntry? {
+    func operatorToEdit(_ call: String) -> OperatorDraft? {
         commitOperatorEdits()
-        guard var entry = userDatabase.find(callSign: call) else { return nil }
-        // Text that couldn't be saved is part of it all the same.
-        for (cell, text) in operatorEdits where cell.call == call {
-            (entry.firstName, entry.lastName) = entry.splitName
-            entry[keyPath: cell.field.entryKeyPath] = text
-            entry.name = .fullName(entry.firstName, entry.lastName)
-        }
-        return entry
+        guard var original = userDatabase.find(callSign: call) else { return nil }
+        // Entries made by hand or from a CSV may only have the name as a whole.
+        (original.firstName, original.lastName) = original.splitName
+        var draft = OperatorDraft(original: original, entry: original)
+        // Text that couldn't be saved is a change like any other.
+        for (cell, text) in operatorEdits where cell.call == call { draft.entry[keyPath: cell.field.entryKeyPath] = text }
+        return draft
     }
 
     /// Fill in a saved operator again from QRZ, keeping the nickname and notes.
@@ -1196,9 +1195,11 @@ final class NetSession {
     }
 
     /// An operator as they were opened in Edit All Details, and as they are now.
-    struct OperatorDraft: Equatable {
+    struct OperatorDraft: Equatable, Identifiable {
         let original: UserEntry
         var entry: UserEntry
+        var id: String { original.callSign }
+        var isChanged: Bool { entry != original }
     }
 
     /// Save what was changed in Edit All Details, and only that: the rest may
@@ -1239,7 +1240,7 @@ final class NetSession {
 
     /// Whether to go ahead and quit with those.
     func mayGiveUpOperatorDraft(ask: @MainActor (String) -> LeavingAnswer = NetSession.askAboutDraft) -> Bool {
-        guard let draft = operatorDraft else { return true }
+        guard let draft = operatorDraft, draft.isChanged else { return true }
         switch ask(draft.entry.callSign) {
         case .save:    return saveOperator(draft)
         case .discard: return true

@@ -30,7 +30,7 @@ struct DatabaseManagerView: View {
     @State private var operators: [UserEntry] = []
     @State private var reports: [ReportRecord] = []
     @State private var reportSelection: Set<Int64> = []
-    @State private var editingOperator: UserEntry?
+    @State private var editingOperator: NetSession.OperatorDraft?
     @State private var pendingOperatorDelete: String?
     @State private var pendingReportDelete: ReportRecord?
 
@@ -68,8 +68,8 @@ struct DatabaseManagerView: View {
         .onAppear(perform: reload)
         .onChange(of: kind) { _, _ in reload() }
         .onChange(of: session.databaseRevision) { _, _ in reload() }
-        .sheet(item: $editingOperator) { entry in
-            OperatorEditorView(entry: entry) { draft in
+        .sheet(item: $editingOperator) { draft in
+            OperatorEditorView(draft: draft) { draft in
                 session.saveOperator(draft)
                 editingOperator = nil
             } onCancel: {
@@ -228,49 +228,47 @@ struct DatabaseManagerView: View {
 /// Edit one saved operator's directory entry.
 private struct OperatorEditorView: View {
     @Environment(NetSession.self) private var session
-    @State var entry: UserEntry
-    /// As it was opened, to tell whether there is anything to lose.
-    @State private var original: UserEntry?
+    @State var draft: NetSession.OperatorDraft
     let onSave: (NetSession.OperatorDraft) -> Void
     let onCancel: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Edit \(entry.callSign)").font(.title2.bold())
+            Text("Edit \(draft.id)").font(.title2.bold())
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
                     Text("First name")
-                    TextField("First name", text: $entry.firstName).textFieldStyle(.roundedBorder)
+                    TextField("First name", text: $draft.entry.firstName).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("Last name")
-                    TextField("Last name", text: $entry.lastName).textFieldStyle(.roundedBorder)
+                    TextField("Last name", text: $draft.entry.lastName).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("Nickname")
-                    TextField("optional", text: $entry.nickname).textFieldStyle(.roundedBorder)
+                    TextField("optional", text: $draft.entry.nickname).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("Street")
-                    TextField("Street", text: $entry.street).textFieldStyle(.roundedBorder)
+                    TextField("Street", text: $draft.entry.street).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("City")
-                    TextField("City", text: $entry.city).textFieldStyle(.roundedBorder)
+                    TextField("City", text: $draft.entry.city).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("County")
-                    TextField("County", text: $entry.county).textFieldStyle(.roundedBorder)
+                    TextField("County", text: $draft.entry.county).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("State")
-                    TextField("State", text: $entry.state)
+                    TextField("State", text: $draft.entry.state)
                         .textFieldStyle(.roundedBorder).frame(width: 90)
                 }
                 GridRow(alignment: .top) {
                     Text("Notes")
-                    TextEditor(text: $entry.notes)
+                    TextEditor(text: $draft.entry.notes)
                         .font(.body)
                         .frame(height: 60)
                         .overlay(RoundedRectangle(cornerRadius: 5)
@@ -287,7 +285,7 @@ private struct OperatorEditorView: View {
                 Button("Cancel") { onCancel() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Save") {
-                    onSave(.init(original: original ?? entry, entry: entry))
+                    onSave(draft)
                 }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
@@ -295,14 +293,7 @@ private struct OperatorEditorView: View {
         }
         .padding(20)
         .frame(width: 470)
-        // Entries made by hand or from a CSV may only have the name as a whole.
-        .onAppear {
-            (entry.firstName, entry.lastName) = entry.splitName
-            original = entry
-        }
-        .onChange(of: entry) {
-            session.operatorDraft = original.flatMap { $0 == entry ? nil : .init(original: $0, entry: entry) }
-        }
+        .onChange(of: draft, initial: true) { session.operatorDraft = draft }
         .onDisappear { session.operatorDraft = nil }
     }
 }

@@ -1177,6 +1177,38 @@ final class NetSessionTests {
         #expect([saved.name, saved.firstName, saved.lastName, saved.county] == ["Salem Radio Club", "", "Salem Radio Club", "Marion"])
     }
 
+    /// Asking QRZ again replaces what was typed only with what QRZ has.
+    @Test func aCorrectionQRZHasNothingForIsKept() async throws {
+        FakeQRZ.reset(["K7ABC": .init(first: "Ann", last: "Baker", city: "Salem", state: "OR")])     // no county
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Bend", county: "Marion"))
+        let grid = session.additions, id = grid.rows[0].id
+        grid.typeCallSign("K7ABC", of: id)
+        grid.type("Deschutes", in: .county, of: id)
+        grid.type("Sisters", in: .city, of: id)
+        grid.refreshFromQRZ(id)
+        await grid.pendingLookups()
+        #expect(grid.rows[0].county == "Deschutes" && grid.rows[0].city == "Salem")
+        session.writeAdditions()
+        #expect(stored("K7ABC", in: session)?.county == "Deschutes" && stored("K7ABC", in: session)?.city == "Salem")
+    }
+
+    /// Put away and shown again: only what came from the directory follows it.
+    @Test func aRowFromQRZFollowsTheDirectoryForTheRest() async throws {
+        FakeQRZ.reset(["K7ABC": .init(first: "Ann", last: "Baker", city: "Salem", state: "OR")])
+        let session = await runningNet()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", county: "Marion", notes: "Old"))
+        type("K7ABC", in: session)
+        let id = session.batch.rows[0].id
+        session.batch.refreshFromQRZ(id)
+        await session.batch.pendingLookups()
+        session.batch.type("Annie", in: .nickname, of: id)
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "A Baker", nickname: "AB", city: "Bend", county: "Deschutes"))
+        session.presentAddCheckIn()
+        let row = session.batch.rows[0]
+        #expect([row.firstName, row.nickname, row.city, row.county, row.notes] == ["Ann", "Annie", "Salem", "Deschutes", ""])
+    }
+
     @Test func namesAreFilledInWhole() async throws {
         FakeQRZ.reset(["K7ABC": .init(city: "Salem", state: "OR")])        // no name
         let session = await signedIn()
@@ -1237,10 +1269,10 @@ final class NetSessionTests {
         // that would still let the entry be read.
         let city = NetSession.DirectoryCell(call: "K7DEF", field: .city)
         session.holdOperatorEdit("Bend", in: city)
-        var entry = try #require(session.operatorToEdit("K7DEF"))
-        #expect(entry.city == "Bend" && session.heldText(in: city) == nil)
-        entry.street = "1 Main St"
-        session.saveOperator(entry)
+        var draft = try #require(session.operatorToEdit("K7DEF"))
+        #expect(draft.entry.city == "Bend" && !draft.isChanged && session.heldText(in: city) == nil)
+        draft.entry.street = "1 Main St"
+        session.saveOperator(draft)
         #expect(stored("K7DEF", in: session)?.city == "Bend" && stored("K7DEF", in: session)?.street == "1 Main St")
     }
 
@@ -1268,8 +1300,8 @@ final class NetSessionTests {
         session.additions.type("Has generator", in: .notes, of: session.additions.rows[0].id)
         session.writeAdditions()
         var edited = opened
-        edited.city = "Bend"
-        session.saveOperator(NetSession.OperatorDraft(original: opened, entry: edited))
+        edited.entry.city = "Bend"
+        session.saveOperator(edited)
         let saved = try #require(stored("K7ABC", in: session))
         #expect([saved.name, saved.city, saved.notes] == ["Ann Baker", "Bend", "Has generator"])
     }
@@ -1295,7 +1327,7 @@ final class NetSessionTests {
         session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Portland"))
         let notes = NetSession.DirectoryCell(call: "K7ABC", field: .notes)
         session.holdOperatorEdit("Heard on 2m", in: notes)
-        #expect(session.operatorToEdit("K7ABC")?.notes == "Heard on 2m")
+        #expect(session.operatorToEdit("K7ABC")?.entry.notes == "Heard on 2m")
         session.holdOperatorEdit("On 70cm", in: notes)
         type("K7ABC", in: session)
         #expect(session.batch.rows[0].notes == "On 70cm")

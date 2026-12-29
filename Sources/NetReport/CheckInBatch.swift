@@ -193,11 +193,28 @@ final class CheckInBatch {
         /// The same with QRZ's answer. What QRZ doesn't have stays as it is in
         /// the directory, so that the row shows what will be saved.
         fileprivate mutating func fill(from record: HamRecord, over known: UserEntry?) {
+            takeOutFilled()
+            keepsDetails = false
+            // What is left was typed. Only QRZ was asked to replace that.
             let answer = UserEntry(record: record), values = CheckInBatch.values(of: answer)
-            fill(from: known ?? answer)
+            if let known {
+                put(CheckInBatch.values(of: known).filter { self[keyPath: $0.key.keyPath].isEmpty })
+                street = known.street.meaningful ?? ""
+            }
             put(values)
             fromQRZ = Set(values.keys)
             if let newStreet = answer.street.meaningful { (street, hasQRZStreet) = (newStreet, true) }
+        }
+
+        /// Bring what was only copied from the directory up to date with it.
+        fileprivate mutating func refill(from known: UserEntry) {
+            let values = CheckInBatch.values(of: known)
+            for field in Field.allCases where !typed.contains(field) && !fromQRZ.contains(field)
+                && self[keyPath: field.keyPath] == filled[field] ?? "" {
+                self[keyPath: field.keyPath] = values[field] ?? ""
+                filled[field] = values[field]
+            }
+            if !hasQRZStreet { street = known.street.meaningful ?? "" }
         }
 
         /// Let a lookup the operator asked for replace even a typed name and
@@ -366,7 +383,9 @@ final class CheckInBatch {
     /// Bring what was filled in from the directory up to date, for a grid that
     /// was put away and is being shown again.
     func refillFromDirectory() {
-        for i in rows.indices where rows[i].lookup == .local { _ = fillFromDirectory(i) }
+        for i in rows.indices where rows[i].lookup == .local || rows[i].lookup == .qrz {
+            if let entry = directory(rows[i].normalizedCall) { rows[i].refill(from: entry) }
+        }
     }
 
     /// Wait until every row has had its lookup, starting any that are still
