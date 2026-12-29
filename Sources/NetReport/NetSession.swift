@@ -796,6 +796,8 @@ final class NetSession {
     /// Save several operators in one go. False when they couldn't be.
     @discardableResult
     private func saveTogether(_ saves: () -> Void) -> Bool {
+        // On its own, and first: what follows may be undone, and is newer.
+        commitOperatorEdits()
         do {
             try userDatabase.together(saves)
             return true
@@ -1043,13 +1045,22 @@ final class NetSession {
 
     // MARK: Leaving with operators still being added
 
-    enum AdditionsAnswer { case save, discard, cancel }
+    enum LeavingAnswer { case save, discard, cancel }
 
-    static func askAboutAdditions(_ count: Int) -> AdditionsAnswer {
+    static func askAboutAdditions(_ count: Int) -> LeavingAnswer {
+        ask("Save the operators you were adding?",
+            "\(count) in Add Operators \(count == 1 ? "hasn't" : "haven't") been saved to the directory yet.")
+    }
+
+    static func askAboutDraft(_ call: String) -> LeavingAnswer {
+        ask("Save the changes to \(call)?", "They haven't been saved to the directory yet.")
+    }
+
+    private static func ask(_ question: String, _ details: String) -> LeavingAnswer {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Save the operators you were adding?"
-        alert.informativeText = "\(count) in Add Operators \(count == 1 ? "hasn't" : "haven't") been saved to the directory yet."
+        alert.messageText = question
+        alert.informativeText = details
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Discard")
         alert.addButton(withTitle: "Cancel")
@@ -1062,7 +1073,7 @@ final class NetSession {
 
     /// Whether to go ahead and quit. Discarding clears nothing: they go with the
     /// app, and are still there if it doesn't quit after all.
-    func mayGiveUpAdditions(ask: @MainActor (Int) -> AdditionsAnswer = NetSession.askAboutAdditions) -> Bool {
+    func mayGiveUpAdditions(ask: @MainActor (Int) -> LeavingAnswer = NetSession.askAboutAdditions) -> Bool {
         guard additions.enteredCount > 0 else { return true }
         switch ask(additions.enteredCount) {
         case .save:
@@ -1147,6 +1158,7 @@ final class NetSession {
         switch await askQRZ(call) {
         case .found(var record):
             record.callSign = call          // see storeDirectoryInfo
+            commitOperatorEdits()           // older than this answer
             do {
                 // Another database may have been opened, or the operator deleted.
                 guard directory === userDatabase, try directory.storedEntry(callSign: call) != nil else { return nil }
@@ -1162,12 +1174,34 @@ final class NetSession {
     }
 
     /// Save an edited directory entry (used by the database manager).
-    func saveOperator(_ entry: UserEntry) {
+    @discardableResult
+    func saveOperator(_ entry: UserEntry) -> Bool {
         do {
+            commitOperatorEdits()
             try storeOperator(entry)
+            // Anything typed for them that still couldn't be saved is older.
+            dropOperatorEdits(for: entry.callSign)
             append(log: "Updated \(entry.callSign) in the operator directory.")
+            return true
         } catch {
             errorMessage = "Save failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Changes made in Edit All Details and not saved yet, for quitting to ask
+    /// about. Not observed: only that window shows them.
+    @ObservationIgnored var operatorDraft: UserEntry?
+
+    /// Whether to go ahead and quit with those.
+    func mayGiveUpOperatorDraft(ask: @MainActor (String) -> LeavingAnswer = NetSession.askAboutDraft) -> Bool {
+        guard var draft = operatorDraft else { return true }
+        switch ask(draft.callSign) {
+        case .save:
+            draft.name = .fullName(draft.firstName, draft.lastName)
+            return saveOperator(draft)
+        case .discard: return true
+        case .cancel:  return false
         }
     }
 

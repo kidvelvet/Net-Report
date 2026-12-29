@@ -131,10 +131,17 @@ final class CheckInBatch {
         func updating(_ known: UserEntry) -> UserEntry {
             var entry = known
             (entry.firstName, entry.lastName) = known.splitName
+            // QRZ's name goes in whole: half of it with half of another is nobody's.
+            let hasQRZName = lookup == .qrz && !(firstName.isEmpty && lastName.isEmpty)
             for field in Field.allCases {
-                let value = self[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
-                if typed.contains(field) || lookup == .qrz && field.isFromRecord && !value.isEmpty {
-                    entry[keyPath: field.entryKeyPath] = value
+                let value = self[keyPath: field.keyPath]
+                // Text no lookup put there was typed, even if a change of call
+                // sign has since let lookups replace it.
+                let isTyped = typed.contains(field) || !value.isEmpty && value != filled[field]
+                let isFromQRZ = lookup == .qrz && field.isFromRecord && !value.isEmpty
+                    || hasQRZName && (field == .firstName || field == .lastName)
+                if isTyped || isFromQRZ {
+                    entry[keyPath: field.entryKeyPath] = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
             if (entry.firstName, entry.lastName) != known.splitName {

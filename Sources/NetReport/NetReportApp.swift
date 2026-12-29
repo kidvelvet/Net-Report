@@ -31,7 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let problem = session.commitOperatorEdits(), !Self.quitAnyway(despite: problem) { return .terminateCancel }
         // Closing the net comes back here when it is done, so it is asked about
         // first. With nothing to lose, quitting is just that.
-        return session.mayGiveUpNet(to: .quit) && session.mayGiveUpAdditions() ? .terminateNow : .terminateCancel
+        return session.mayGiveUpNet(to: .quit) && session.mayGiveUpOperatorDraft() && session.mayGiveUpAdditions()
+            ? .terminateNow : .terminateCancel
     }
 
     private static func quitAnyway(despite problem: String) -> Bool {

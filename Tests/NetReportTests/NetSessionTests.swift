@@ -988,7 +988,9 @@ final class NetSessionTests {
         session.holdOperatorEdit("Mobile on Sundays", in: .init(call: "K7ABC", field: .notes))
         #expect(stored("K7ABC", in: session)?.notes == "")            // still being typed
         // Something else changes the same operator meanwhile.
-        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Salem", state: "OR"))
+        session.additions.typeCallSign("K7ABC", of: session.additions.rows[0].id)
+        session.additions.type("Salem", in: .city, of: session.additions.rows[0].id)
+        session.writeAdditions()
         session.commitOperatorEdits()
         let saved = try #require(stored("K7ABC", in: session))
         #expect(saved.notes == "Mobile on Sundays")
@@ -1095,7 +1097,7 @@ final class NetSessionTests {
     @Test func quittingAsksAboutOperatorsBeingAdded() async throws {
         let session = await runningNet()
         var asked: [Int] = []
-        func answer(_ answer: NetSession.AdditionsAnswer) -> Bool { session.mayGiveUpAdditions { asked.append($0); return answer } }
+        func answer(_ answer: NetSession.LeavingAnswer) -> Bool { session.mayGiveUpAdditions { asked.append($0); return answer } }
         #expect(answer(.cancel) && asked.isEmpty)               // nothing to ask about
 
         session.additions.typeCallSign("K7ABC", of: session.additions.rows[0].id)
@@ -1135,6 +1137,72 @@ final class NetSessionTests {
         session.commitOperatorEdits()
         session.additions.refillFromDirectory()
         #expect(session.additions.rows[0].notes == "Newer still")
+    }
+
+    /// Details typed before the call sign, or before it was corrected, may be
+    /// replaced by a lookup; those that weren't are on show, so are saved.
+    @Test func detailsTypedBeforeTheCallSignAreSaved() async throws {
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", notes: "Liaison"))
+        let id = session.additions.rows[0].id
+        session.additions.type("Bend", in: .city, of: id)
+        session.additions.type("Bob", in: .firstName, of: id)
+        session.additions.typeCallSign("K7ABC", of: id)
+        #expect(session.additions.rows[0].city == "Bend" && session.additions.rows[0].firstName == "Ann")
+        session.writeAdditions()
+        #expect(stored("K7ABC", in: session)?.city == "Bend")
+        #expect(stored("K7ABC", in: session)?.name == "Ann Baker")
+
+        // Typed, then looked up again without an answer.
+        session.saveOperator(UserEntry(callSign: "K7ZZZ", name: "Zed Young", city: "Salem"))
+        let next = session.additions.rows[0].id
+        session.additions.typeCallSign("K7ZZZ", of: next)
+        session.additions.type("Eugene", in: .city, of: next)
+        session.additions.refreshFromQRZ(next)
+        await session.additions.pendingLookups()
+        session.writeAdditions()
+        #expect(stored("K7ZZZ", in: session)?.city == "Eugene")
+    }
+
+    @Test func aNameFromQRZIsNotMixedWithTheOldOne() async throws {
+        FakeQRZ.reset(["K7CLB": .init(last: "Salem Radio Club", city: "Salem", state: "OR")])
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7CLB", name: "Bob Smith", county: "Marion"))
+        let id = session.additions.rows[0].id
+        session.additions.typeCallSign("K7CLB", of: id)
+        session.additions.refreshFromQRZ(id)
+        await session.additions.pendingLookups()
+        session.writeAdditions()
+        let saved = try #require(stored("K7CLB", in: session))
+        #expect([saved.name, saved.firstName, saved.lastName, saved.county] == ["Salem Radio Club", "", "Salem Radio Club", "Marion"])
+    }
+
+    @Test func quittingAsksAboutAnOperatorBeingEdited() {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker"))
+        #expect(session.mayGiveUpOperatorDraft { _ in .cancel })
+        session.operatorDraft = UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Anne", lastName: "Baker", street: "1 Main St")
+        #expect(!session.mayGiveUpOperatorDraft { _ in .cancel })
+        #expect(session.mayGiveUpOperatorDraft { _ in .discard })
+        #expect(stored("K7ABC", in: session)?.street == "")
+        #expect(session.mayGiveUpOperatorDraft { _ in .save })
+        #expect(stored("K7ABC", in: session)?.street == "1 Main St" && stored("K7ABC", in: session)?.name == "Anne Baker")
+    }
+
+    /// Text that couldn't be saved is tried again, but not over something newer.
+    @Test func anOldEditDoesNotReplaceANewerOne() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
+        let users = folder.appendingPathComponent("users.sqlite"), away = folder.appendingPathComponent("away")
+        try FileManager.default.moveItem(at: users, to: away)
+        session.holdOperatorEdit("Bend", in: .init(call: "K7DEF", field: .city))
+        #expect(session.commitOperatorEdits() != nil)
+        try FileManager.default.moveItem(at: away, to: users)
+        // Nor may opening the database again leave it waiting to do so.
+        session.useDatabase(at: folder)
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox", city: "Salem"))
+        session.commitOperatorEdits()
+        #expect(stored("K7DEF", in: session)?.city == "Salem")
     }
 
     @Test func whatIsBeingTypedInTheDirectoryIsUsedAtOnce() async throws {

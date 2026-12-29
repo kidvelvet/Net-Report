@@ -231,7 +231,10 @@ struct DatabaseManagerView: View {
 
 /// Edit one saved operator's directory entry.
 private struct OperatorEditorView: View {
+    @Environment(NetSession.self) private var session
     @State var entry: UserEntry
+    /// As it was opened, to tell whether there is anything to lose.
+    @State private var original: UserEntry?
     let onSave: (UserEntry) -> Void
     let onCancel: () -> Void
 
@@ -298,6 +301,11 @@ private struct OperatorEditorView: View {
         .padding(20)
         .frame(width: 470)
         // Entries made by hand or from a CSV may only have the name as a whole.
-        .onAppear { (entry.firstName, entry.lastName) = entry.splitName }
+        .onAppear {
+            (entry.firstName, entry.lastName) = entry.splitName
+            original = entry
+        }
+        .onChange(of: entry) { session.operatorDraft = entry == original ? nil : entry }
+        .onDisappear { session.operatorDraft = nil }
     }
 }
