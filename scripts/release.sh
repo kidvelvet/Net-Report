@@ -92,8 +92,14 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 git fetch --quiet --tags origin
 LOCAL="$(git rev-parse HEAD)"
 REMOTE="$(git rev-parse "origin/$BRANCH" 2>/dev/null || echo none)"
-[ "$LOCAL" = "$REMOTE" ] || die "HEAD and origin/$BRANCH differ — push or pull first"
-ok "in sync with origin/$BRANCH"
+if [ "$LOCAL" = "$REMOTE" ]; then
+    ok "in sync with origin/$BRANCH"
+elif [ "$DRY_RUN" = 1 ] && git merge-base --is-ancestor "$REMOTE" "$LOCAL" 2>/dev/null; then
+    # Pushing makes the source public, so a rehearsal can come before it.
+    warn "$(git rev-list --count "$REMOTE..$LOCAL") commits not pushed to origin/$BRANCH yet — push before releasing"
+else
+    die "HEAD and origin/$BRANCH differ — push or pull first"
+fi
 
 git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && die "tag $TAG already exists locally"
 git ls-remote --exit-code --tags origin "$TAG" >/dev/null 2>&1 && die "tag $TAG already exists on origin"

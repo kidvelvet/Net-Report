@@ -62,7 +62,8 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
   than quietly given an empty one.
 - **Edit the directory any time** — **Edit ▸ Edit Databases…** (⇧⌘D) shows every
   operator in a spreadsheet you can search and type straight into, with no net
-  running. **Add Operators…** (⇧⌘K) takes call signs in the same autofilling grid as
+  running. Each cell is saved as you leave it; if it can't be, your text stays and a
+  notice says why. **Add Operators…** (⇧⌘K) takes call signs in the same autofilling grid as
   check-ins, but saves them to the directory only: for people you hear on a net
   someone else is running, or to add a note to someone you know.
 - **Database manager** — the same window reviews the report log, and backs up or
@@ -158,6 +159,9 @@ Pick the folder on the drive in the same way. What is in it decides what happens
 Changes and report PDFs are then saved on that drive, not in your usual folder, and
 the two are not merged. The app opens with the last one used as *Current*, so check
 which that is before the next net.
+
+If the drive is disconnected while in use, reconnect it and choose the database
+again. Anything typed in the directory that couldn't be saved is saved then.
 
 ## Project layout
 
