@@ -280,7 +280,12 @@ final class NetSession {
 
     /// Every write to the operator directory goes through these two helpers, so
     /// the cached `operatorCount` can never be left stale by a new call site.
-    private func storeDirectoryInfo(_ record: HamRecord) {
+    ///
+    /// Filed under the call sign asked about: QRZ answers for a former one with
+    /// the operator's present one.
+    private func storeDirectoryInfo(_ record: HamRecord, as call: String) {
+        var record = record
+        record.callSign = call
         try? userDatabase.saveDirectoryInfo(record)
         refreshOperatorCount()   // also bumps databaseRevision
     }
@@ -539,9 +544,17 @@ final class NetSession {
         do {
             let reports = try NetDatabase(path: folder.appendingPathComponent(DataFolder.reportsFile).path)
             let operators = try UserDatabase(path: folder.appendingPathComponent(DataFolder.operatorsFile).path)
-            commitOperatorEdit()        // into the directory it was typed in
+            // Into the directory it was typed in. Text that can't be saved there
+            // mustn't go into another, but when this is the same one opened
+            // again, as after its drive was away, it can be saved now.
+            let problem = commitOperatorEdits()
+            if problem != nil, folder.standardizedFileURL.path != outputDirectory.standardizedFileURL.path {
+                errorMessage = problem
+                dropOperatorEdits()
+            }
             database = reports
             userDatabase = operators
+            commitOperatorEdits()
         } catch {
             errorMessage = "Could not open the database in \(folder.path): \(error.localizedDescription)"
             return false
@@ -669,7 +682,7 @@ final class NetSession {
             guard netID == net else { return }
             switch answer {
             case .found(let record):
-                storeDirectoryInfo(record)
+                storeDirectoryInfo(record, as: call)
                 entry = userDatabase.find(callSign: call) ?? UserEntry(record: record)
             case .miss:
                 errorMessage = client == nil
@@ -716,15 +729,25 @@ final class NetSession {
     }
 
     private func makeBatch(editing row: (id: CheckIn.ID, row: CheckInBatch.Row)? = nil) -> CheckInBatch {
-        CheckInBatch(directory: { [weak self] in self?.userDatabase.find(callSign: $0) },
+        CheckInBatch(directory: { [weak self] in self?.currentEntry(for: $0) },
                      qrz: { [weak self] in await self?.askQRZ($0) ?? .miss("") },
                      editing: row)
+    }
+
+    /// An operator's directory entry, with anything still being typed into it.
+    private func currentEntry(for call: String) -> UserEntry? {
+        // Not again if it has just failed: that can mean a wait each time.
+        if operatorEditProblem == nil { commitOperatorEdits() }
+        return userDatabase.find(callSign: call)
     }
 
     /// True when a station has already been logged tonight.
     func isCheckedIn(_ call: String) -> Bool { checkIns.contains { $0.callSign == call } }
 
-    func presentAddCheckIn() { checkInPage = .entry }
+    func presentAddCheckIn() {
+        batch.refillFromDirectory()
+        checkInPage = .entry
+    }
 
     /// Close the check-in window. What was typed is kept for next time.
     func closeCheckIns() { checkInPage = nil }
@@ -822,8 +845,8 @@ final class NetSession {
 
     // MARK: Logging
 
-    /// Save a row's details to the operator directory, and return them, and
-    /// whether that worked.
+    /// Save what a row adds to the operator directory. Returns the details as the
+    /// row shows them, and whether saving worked.
     ///
     /// A call sign nothing is known about is only written when that was the
     /// point (`evenIfBare`); a check-in alone doesn't put one in the directory.
@@ -833,7 +856,7 @@ final class NetSession {
             row[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let call = row.normalizedCall
-        let known = userDatabase.find(callSign: call)
+        let known = currentEntry(for: call)
         let entry = UserEntry(
             callSign: call,
             name: .fullName(cell(.firstName), cell(.lastName)),
@@ -842,7 +865,7 @@ final class NetSession {
             city: cell(.city), county: cell(.county), state: cell(.state), notes: cell(.notes))
         if evenIfBare || known != nil || entry.hasStationDetails || !entry.nickname.isEmpty || !entry.notes.isEmpty {
             do {
-                try storeOperator(entry, isNew: known == nil)
+                try storeOperator(known.map(row.updating) ?? entry, isNew: known == nil)
             } catch {
                 errorMessage = "Could not save to the operator directory: \(error.localizedDescription)"
                 return (entry, false)
@@ -968,6 +991,7 @@ final class NetSession {
     func deleteOperator(callSign: String) {
         do {
             try userDatabase.delete(callSign: callSign)
+            dropOperatorEdits(for: callSign)
             append(log: "Removed \(callSign) from the operator directory.")
             refreshOperatorCount()
         } catch {
@@ -1017,35 +1041,103 @@ final class NetSession {
         return true
     }
 
-    /// One cell of the directory being typed in. Written when it is left rather
-    /// than at every key, and not observed: only that cell shows it.
-    @ObservationIgnored private var operatorEdit: (call: String, field: CheckInBatch.Field, text: String)?
+    // MARK: Leaving with operators still being added
 
-    func holdOperatorEdit(_ text: String, in field: CheckInBatch.Field, of call: String) {
-        if let held = operatorEdit, held.call != call || held.field != field { commitOperatorEdit() }
-        operatorEdit = (call, field, text)
+    enum AdditionsAnswer { case save, discard, cancel }
+
+    static func askAboutAdditions(_ count: Int) -> AdditionsAnswer {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Save the operators you were adding?"
+        alert.informativeText = "\(count) in Add Operators \(count == 1 ? "hasn't" : "haven't") been saved to the directory yet."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:  return .save
+        case .alertSecondButtonReturn: return .discard
+        default:                       return .cancel
+        }
     }
 
-    /// Save the cell being typed in, if there is one. Safe to call at any time.
-    /// False when it couldn't be saved.
-    @discardableResult
-    func commitOperatorEdit() -> Bool {
-        guard let edit = operatorEdit else { return true }
-        operatorEdit = nil
-        do {
-            // Read afresh: a check-in may have changed the rest of the row since.
-            guard var entry = try userDatabase.storedEntry(callSign: edit.call) else { return true }
-            (entry.firstName, entry.lastName) = entry.splitName
-            let text = edit.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard entry[keyPath: edit.field.entryKeyPath] != text else { return true }
-            entry[keyPath: edit.field.entryKeyPath] = text
-            entry.name = .fullName(entry.firstName, entry.lastName)
-            try storeOperator(entry, isNew: false)
-            return true
-        } catch {
-            errorMessage = "Could not save \(edit.call): \(error.localizedDescription)"
-            return false
+    /// Whether to go ahead and quit. Discarding clears nothing: they go with the
+    /// app, and are still there if it doesn't quit after all.
+    func mayGiveUpAdditions(ask: @MainActor (Int) -> AdditionsAnswer = NetSession.askAboutAdditions) -> Bool {
+        guard additions.enteredCount > 0 else { return true }
+        switch ask(additions.enteredCount) {
+        case .save:
+            if let row = additions.rowMissingCallSign {
+                errorMessage = "Row \(row) in Add Operators has details but no call sign. Add one, or remove the row."
+                return false
+            }
+            return writeAdditions()
+        case .discard: return true
+        case .cancel:  return false
         }
+    }
+
+    // MARK: Cells being typed in
+
+    struct DirectoryCell: Hashable {
+        var call: String
+        var field: CheckInBatch.Field
+    }
+
+    /// Text typed into cells of the directory and not saved yet: the one being
+    /// typed in, and any that couldn't be saved. Written when a cell is left
+    /// rather than at every key, and not observed: only that cell shows it.
+    @ObservationIgnored private var operatorEdits: [DirectoryCell: String] = [:]
+    /// Why some of those couldn't be saved. They are tried again with the next.
+    private(set) var operatorEditProblem: String?
+
+    func holdOperatorEdit(_ text: String, in cell: DirectoryCell) {
+        if operatorEditProblem == nil, operatorEdits.keys.contains(where: { $0 != cell }) { commitOperatorEdits() }
+        operatorEdits[cell] = text
+    }
+
+    func heldText(in cell: DirectoryCell) -> String? { operatorEdits[cell] }
+
+    /// Save what has been typed in the directory. Safe to call at any time.
+    /// Returns what went wrong, if anything did; the text is then kept.
+    @discardableResult
+    func commitOperatorEdits() -> String? {
+        guard !operatorEdits.isEmpty else { return nil }
+        var problem: String?
+        for (cell, text) in operatorEdits {
+            do {
+                try saveOperatorEdit(text, in: cell)
+                operatorEdits[cell] = nil
+            } catch {
+                problem = "Could not save the \(cell.field.title.lowercased()) typed for \(cell.call): \(error.localizedDescription)"
+                break           // the rest would fail, or wait, just the same
+            }
+        }
+        if problem != operatorEditProblem { operatorEditProblem = problem }
+        return problem
+    }
+
+    private func saveOperatorEdit(_ text: String, in cell: DirectoryCell) throws {
+        // Read afresh: a check-in may have changed the rest of the row since. An
+        // operator who has been deleted has nothing to save to.
+        guard var entry = try userDatabase.storedEntry(callSign: cell.call) else { return }
+        (entry.firstName, entry.lastName) = entry.splitName
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard entry[keyPath: cell.field.entryKeyPath] != text else { return }
+        entry[keyPath: cell.field.entryKeyPath] = text
+        entry.name = .fullName(entry.firstName, entry.lastName)
+        try storeOperator(entry, isNew: false)
+    }
+
+    /// Forget what was typed: for one operator, or everyone.
+    private func dropOperatorEdits(for call: String? = nil) {
+        operatorEdits = call.map { call in operatorEdits.filter { $0.key.call != call } } ?? [:]
+        if operatorEdits.isEmpty { operatorEditProblem = nil }
+    }
+
+    /// The directory's entry for an operator, to be edited as a whole.
+    func operatorToEdit(_ call: String) -> UserEntry? {
+        commitOperatorEdits()
+        return userDatabase.find(callSign: call)
     }
 
     /// Fill in a saved operator again from QRZ, keeping the nickname and notes.
@@ -1053,8 +1145,16 @@ final class NetSession {
     func refreshOperator(_ call: String) async -> String? {
         let directory = userDatabase
         switch await askQRZ(call) {
-        case .found(let record):
-            if directory === userDatabase { storeDirectoryInfo(record) }
+        case .found(var record):
+            record.callSign = call          // see storeDirectoryInfo
+            do {
+                // Another database may have been opened, or the operator deleted.
+                guard directory === userDatabase, try directory.storedEntry(callSign: call) != nil else { return nil }
+                try directory.saveDirectoryInfo(record)
+            } catch {
+                return "Could not save \(call): \(error.localizedDescription)"
+            }
+            refreshOperatorCount()
             return nil
         case .miss(let why):
             return why
@@ -1075,6 +1175,11 @@ final class NetSession {
     /// Returns true only when a backup was actually written.
     @discardableResult
     func backupDatabase(_ kind: DatabaseKind) -> Bool {
+        // Clicking a button doesn't leave the cell being typed in.
+        if kind == .operators, let problem = commitOperatorEdits() {
+            errorMessage = problem
+            return false
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "sqlite") ?? .data]
         panel.allowsOtherFileTypes = true
@@ -1136,6 +1241,7 @@ final class NetSession {
                 refreshSetupState()
             case .operators:
                 try userDatabase.eraseAll()
+                dropOperatorEdits()
                 refreshOperatorCount()
             }
             append(log: "\(kind.rawValue) erased.")
@@ -1185,6 +1291,7 @@ final class NetSession {
     /// The answer to that question: create the reports with it. When the net was
     /// already reported, the answer also says whose message number to use.
     func closeNet(additionalTraffic: Int, numbering: MessageNumbering = .keep) async {
+        guard !isGeneratingReport else { return }       // a double click
         self.additionalTraffic = min(max(additionalTraffic, Self.trafficRange.lowerBound), Self.trafficRange.upperBound)
         isClosingNet = false
         let saved = await generateReport(numbering: numbering)
@@ -1210,6 +1317,7 @@ final class NetSession {
         }
         isGeneratingReport = true
         defer { isGeneratingReport = false }
+        commitOperatorEdits()                           // the form is made from the directory
 
         let receiver = receivingStation.trimmingCharacters(in: .whitespaces).uppercased()
         guard !receiver.isEmpty else {
@@ -1240,7 +1348,7 @@ final class NetSession {
         var receivingRecord = local.flatMap { $0.lastName.isEmpty ? nil : $0.record }
         if receivingRecord == nil, let client,
            let fetched = (try? await client.lookup(callSign: receiver)) ?? nil {
-            storeDirectoryInfo(fetched)
+            storeDirectoryInfo(fetched, as: receiver)
             receivingRecord = fetched
         }
         guard netID == net else { return false }
@@ -1345,7 +1453,7 @@ final class NetSession {
     /// added after a report was made used to be silently discarded on quit,
     /// because one report had already been made.
     var hasUnsavedNet: Bool {
-        netStarted && (batch.waitingCount > 0 || hasUnsavedEdit
+        netStarted && (batch.enteredCount > 0 || hasUnsavedEdit
                        || !checkIns.isEmpty && currentFingerprint != reportedFingerprint)
     }
 
@@ -1372,7 +1480,7 @@ final class NetSession {
     func closeQuestion(before next: NextStep) -> CloseQuestion {
         let (what, doing) = next == .quit ? ("quitting", "Quitting") : ("starting a new net", "Starting a new net")
         let discard = next == .quit ? "Quit Without Saving" : "Start Without Saving"
-        let number = nextMessageNumber, n = totalCheckins, waiting = batch.waitingCount
+        let number = nextMessageNumber, n = totalCheckins, waiting = batch.enteredCount
         var count = "\(n) check-in\(n == 1 ? "" : "s")"
         if waiting > 0 { count += " and \(waiting) more not yet submitted" }
 

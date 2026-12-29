@@ -528,6 +528,13 @@ struct UserDatabaseTests {
         #expect(found.county == "Lane")
         #expect(found.nickname == "Ted")      // local additions kept
         #expect(found.notes == "Prefers 2m")
+
+        // What QRZ doesn't have replaces nothing.
+        try db.saveDirectoryInfo(HamRecord(callSign: "W1AW", name: "Unknown", street: "Unknown", city: "Bend",
+                                           county: "Unknown", state: ""))
+        let after = try #require(db.find(callSign: "W1AW"))
+        #expect([after.name, after.firstName, after.lastName, after.street, after.city, after.county, after.state]
+                == ["Theodore Marks", "Theodore", "Marks", "5 Rd", "Bend", "Lane", "OR"])
     }
 
     /// A full save (the editor's Save) *does* apply cleared fields.

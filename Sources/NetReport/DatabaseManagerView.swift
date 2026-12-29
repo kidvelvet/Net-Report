@@ -136,7 +136,8 @@ struct DatabaseManagerView: View {
             }
             .padding(12)
             OperatorGrid(operators: shown, size: fonts.cgSize(.operatorDirectory),
-                         onEdit: { editingOperator = $0 },
+                         // Read again: the row may have just been typed in.
+                         onEdit: { editingOperator = session.operatorToEdit($0.callSign) },
                          onDelete: { pendingOperatorDelete = $0.callSign })
                 .overlay {
                     if operators.isEmpty {

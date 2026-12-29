@@ -27,7 +27,8 @@ import NetReportKit
 /// lookup until the test releases it — which is how "the operator did something
 /// else while a lookup was in flight" gets tested.
 final class FakeQRZ: URLProtocol {
-    struct Station { var first = "", last = "", city = "", county = "", state = "" }
+    /// `now` is the call sign it answers with, when the station has a new one.
+    struct Station { var first = "", last = "", city = "", county = "", state = "", now: String? }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var stations: [String: Station] = [:]
@@ -66,7 +67,7 @@ final class FakeQRZ: URLProtocol {
         let xml: String = Self.lock.withLock {
             Self.lookupLog.append(call)
             guard let s = Self.stations[call] else { return "<Session><Error>Not found: \(call)</Error></Session>" }
-            return "<Session><Key>k</Key></Session><Callsign><call>\(call)</call><fname>\(s.first)</fname>"
+            return "<Session><Key>k</Key></Session><Callsign><call>\(s.now ?? call)</call><fname>\(s.first)</fname>"
                 + "<name>\(s.last)</name><addr2>\(s.city)</addr2><county>\(s.county)</county>"
                 + "<state>\(s.state)</state></Callsign>"
         }
@@ -773,6 +774,34 @@ final class NetSessionTests {
         #expect(!session.hasUnsavedNet)
     }
 
+    /// The second click finds the report being made, and must not undo what is
+    /// to follow it.
+    @Test func aDoubleClickStillQuits() async throws {
+        let session = await runningNet()
+        let quits = countingQuits(session)
+        session.receivingStation = "W1AW"
+        session.closeNet(then: .quit)
+        FakeQRZ.holdLookups()
+        let first = Task { await session.closeNet(additionalTraffic: 0) }
+        try await until { FakeQRZ.waitingCount == 1 }
+        await session.closeNet(additionalTraffic: 0)
+        #expect(session.afterClosing == .quit)
+        FakeQRZ.releaseLookups()
+        await first.value
+        #expect(quits() == 1 && session.reportCount == 1)
+    }
+
+    /// On a row with no call sign yet, there is still something to lose.
+    @Test func detailsWithoutACallSignCountAsUnsaved() async {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        #expect(!session.hasUnsavedNet)
+        session.batch.type("Pat", in: .firstName, of: session.batch.rows[0].id)
+        #expect(session.hasUnsavedNet)
+        #expect(session.closeQuestion(before: .quit).details.contains("1 more not yet submitted"))
+    }
+
     // MARK: New Net
 
     /// Answers the question, counting how often it was asked.
@@ -849,6 +878,19 @@ final class NetSessionTests {
         #expect(window.attachedSheet === sheet)
         window.update()
         #expect(!sheet.preventsApplicationTerminationWhenModal)
+        // Whichever window it is on: Add Operators is on the Databases window.
+        let other = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 100),
+                             styleMask: [.titled], backing: .buffered, defer: true)
+        let its = NSWindow(contentRect: .init(x: 0, y: 0, width: 100, height: 50),
+                           styleMask: [.titled], backing: .buffered, defer: true)
+        for each in [other, its] { each.isReleasedWhenClosed = false }
+        other.alphaValue = 0
+        other.orderBack(nil)
+        other.beginSheet(its) { _ in }
+        other.update()
+        #expect(!its.preventsApplicationTerminationWhenModal)
+        other.endSheet(its)
+        other.close()
         window.endSheet(sheet)
         window.close()
     }
@@ -942,21 +984,21 @@ final class NetSessionTests {
     @Test func editingACellSavesJustThatCell() throws {
         let session = signedOut()
         session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Portland", state: "OR"))
-        session.holdOperatorEdit("Mobile on Sun", in: .notes, of: "K7ABC")
-        session.holdOperatorEdit("Mobile on Sundays", in: .notes, of: "K7ABC")
+        session.holdOperatorEdit("Mobile on Sun", in: .init(call: "K7ABC", field: .notes))
+        session.holdOperatorEdit("Mobile on Sundays", in: .init(call: "K7ABC", field: .notes))
         #expect(stored("K7ABC", in: session)?.notes == "")            // still being typed
         // Something else changes the same operator meanwhile.
         session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Salem", state: "OR"))
-        session.commitOperatorEdit()
+        session.commitOperatorEdits()
         let saved = try #require(stored("K7ABC", in: session))
         #expect(saved.notes == "Mobile on Sundays")
         #expect(saved.city == "Salem")
 
         // Moving to another cell saves the one before it.
-        session.holdOperatorEdit("Anne", in: .firstName, of: "K7ABC")
-        session.holdOperatorEdit("", in: .state, of: "K7ABC")
+        session.holdOperatorEdit("Anne", in: .init(call: "K7ABC", field: .firstName))
+        session.holdOperatorEdit("", in: .init(call: "K7ABC", field: .state))
         #expect(stored("K7ABC", in: session)?.name == "Anne Baker")
-        session.commitOperatorEdit()
+        session.commitOperatorEdits()
         #expect(stored("K7ABC", in: session)?.state == "")
         #expect(session.checkIns.isEmpty)
     }
@@ -964,9 +1006,9 @@ final class NetSessionTests {
     @Test func aHeldEditGoesToTheDatabaseItWasTypedIn() throws {
         let session = signedOut()
         session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
-        session.holdOperatorEdit("Typed here", in: .notes, of: "K7DEF")
+        session.holdOperatorEdit("Typed here", in: .init(call: "K7DEF", field: .notes))
         session.pickDatabase(at: try makeFolder("other", with: "K7DEF"))
-        session.commitOperatorEdit()
+        session.commitOperatorEdits()
         #expect(stored("K7DEF", in: session)?.notes == "")
         session.pickDatabase(at: folder)
         #expect(stored("K7DEF", in: session)?.notes == "Typed here")
@@ -1005,24 +1047,109 @@ final class NetSessionTests {
     }
 
     /// As when a backup drive is unplugged: what was typed must survive.
-    @Test func operatorsThatCannotBeSavedAreNotLost() async throws {
+    @Test func whatCannotBeSavedIsNotLost() async throws {
         let session = signedOut()
         session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
         session.additions.typeCallSign("K7NEW", of: session.additions.rows[0].id)
         session.additions.type("Heard on 2m", in: .notes, of: session.additions.rows[0].id)
-        session.holdOperatorEdit("Bend", in: .city, of: "K7DEF")
-        try FileManager.default.removeItem(at: folder.appendingPathComponent("users.sqlite"))
+        let users = folder.appendingPathComponent("users.sqlite"), away = folder.appendingPathComponent("away")
+        try FileManager.default.moveItem(at: users, to: away)
 
         #expect(await session.saveAdditions()?.contains("Could not save") == true)
         #expect(session.errorMessage == nil)                    // said beside the grid
         #expect(session.additions.rows[0].notes == "Heard on 2m")
-        #expect(session.additions.waitingCount == 1)
         #expect(!session.writeAdditions())
+        #expect(session.additions.waitingCount == 1)
 
-        AppDelegate.session = session
-        defer { AppDelegate.session = nil }
-        #expect(AppDelegate().applicationShouldTerminate(.shared) == .terminateCancel)
-        #expect(session.errorMessage?.contains("Could not save K7DEF") == true)
+        let city = NetSession.DirectoryCell(call: "K7DEF", field: .city)
+        session.holdOperatorEdit("Bend", in: city)
+        #expect(session.commitOperatorEdits()?.contains("K7DEF") == true)
+        #expect(session.operatorEditProblem?.contains("city") == true)
+        #expect(session.heldText(in: city) == "Bend")
+        #expect(!session.backupDatabase(.operators))            // it would be missing from it
+
+        // The drive is back, and the same database is opened again.
+        try FileManager.default.moveItem(at: away, to: users)
+        session.holdOperatorEdit("Liaison", in: .init(call: "K7DEF", field: .notes))
+        session.useDatabase(at: folder)
+        #expect(session.operatorEditProblem == nil && session.heldText(in: city) == nil)
+        #expect(stored("K7DEF", in: session)?.city == "Bend")
+        #expect(stored("K7DEF", in: session)?.notes == "Liaison")
+        #expect(await session.saveAdditions() == nil)
+        #expect(stored("K7NEW", in: session)?.notes == "Heard on 2m")
+    }
+
+    /// It was typed about somebody in the other one.
+    @Test func whatCannotBeSavedDoesNotGoIntoAnotherDatabase() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
+        let other = try makeFolder("other", with: "K7DEF")
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("users.sqlite"))
+        session.holdOperatorEdit("Typed here", in: .init(call: "K7DEF", field: .notes))
+        session.useDatabase(at: other)
+        #expect(session.errorMessage?.contains("K7DEF") == true)
+        #expect(session.operatorEditProblem == nil)
+        #expect(session.commitOperatorEdits() == nil && stored("K7DEF", in: session)?.notes == "")
+    }
+
+    @Test func quittingAsksAboutOperatorsBeingAdded() async throws {
+        let session = await runningNet()
+        var asked: [Int] = []
+        func answer(_ answer: NetSession.AdditionsAnswer) -> Bool { session.mayGiveUpAdditions { asked.append($0); return answer } }
+        #expect(answer(.cancel) && asked.isEmpty)               // nothing to ask about
+
+        session.additions.typeCallSign("K7ABC", of: session.additions.rows[0].id)
+        session.additions.type("Pat", in: .firstName, of: session.additions.rows[1].id)
+        #expect(!answer(.cancel))
+        // Discarding goes with quitting, which may be called off yet.
+        #expect(answer(.discard))
+        #expect(session.additions.enteredCount == 2)
+        // One of them can't be saved, so none is dropped.
+        #expect(!answer(.save))
+        #expect(session.errorMessage?.contains("Row 2") == true)
+        #expect(session.additions.enteredCount == 2)
+        #expect(asked == [2, 2, 2])
+
+        session.additions.typeCallSign("K7DEF", of: session.additions.rows[1].id)
+        #expect(answer(.save))
+        #expect(session.additions.enteredCount == 0)
+        #expect(stored("K7DEF", in: session)?.firstName == "Pat")
+    }
+
+    /// A grid can be put away for a while, and the directory change meanwhile.
+    @Test func savingARowLeavesNewerDetailsAlone() async throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Bend", notes: "Old note"))
+        let id = session.additions.rows[0].id
+        session.additions.typeCallSign("K7ABC", of: id)
+        session.additions.type("Bend", in: .city, of: id)       // reported on being left, not typed
+        session.additions.type("Annie", in: .nickname, of: id)
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", street: "1 New Rd", city: "Salem", notes: "New note"))
+        session.writeAdditions()
+        let saved = try #require(stored("K7ABC", in: session))
+        #expect([saved.name, saved.nickname, saved.street, saved.city, saved.notes] == ["Ann Baker", "Annie", "1 New Rd", "Salem", "New note"])
+
+        // And it is up to date when shown again.
+        session.additions.typeCallSign("K7ABC", of: session.additions.rows[0].id)
+        session.holdOperatorEdit("Newer still", in: .init(call: "K7ABC", field: .notes))
+        session.commitOperatorEdits()
+        session.additions.refillFromDirectory()
+        #expect(session.additions.rows[0].notes == "Newer still")
+    }
+
+    @Test func whatIsBeingTypedInTheDirectoryIsUsedAtOnce() async throws {
+        let session = await runningNet()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Portland"))
+        let notes = NetSession.DirectoryCell(call: "K7ABC", field: .notes)
+        session.holdOperatorEdit("Heard on 2m", in: notes)
+        #expect(session.operatorToEdit("K7ABC")?.notes == "Heard on 2m")
+        session.holdOperatorEdit("On 70cm", in: notes)
+        type("K7ABC", in: session)
+        #expect(session.batch.rows[0].notes == "On 70cm")
+        session.holdOperatorEdit("Gone", in: notes)
+        session.deleteOperator(callSign: "K7ABC")
+        #expect(session.heldText(in: notes) == nil)
+        #expect(session.commitOperatorEdits() == nil && stored("K7ABC", in: session) == nil)
     }
 
     @Test func addingNeedsACallSign() async {
@@ -1039,6 +1166,21 @@ final class NetSessionTests {
         let saved = try #require(stored("K7ABC", in: session))
         #expect([saved.name, saved.nickname, saved.notes, saved.city] == ["Ann Baker", "Annie", "Liaison", "Portland"])
         #expect(await session.refreshOperator("K7ZZZ") != nil)
+    }
+
+    @Test func refreshingLosesNothing() async throws {
+        FakeQRZ.reset(["KJ7OLD": .init(first: "Pat", last: "Lee", city: "Bend", state: "OR", now: "W7NEW")])
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "KJ7OLD", name: "", nickname: "Patty", street: "1 Main St", county: "Marion"))
+        // QRZ answers under a new call sign and has no county or street.
+        #expect(await session.refreshOperator("KJ7OLD") == nil)
+        #expect(session.operatorRows().map(\.callSign) == ["KJ7OLD"])
+        let saved = try #require(stored("KJ7OLD", in: session))
+        #expect([saved.name, saved.nickname, saved.street, saved.city, saved.county]
+                == ["Pat Lee", "Patty", "1 Main St", "Bend", "Marion"])
+
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("users.sqlite"))
+        #expect(await session.refreshOperator("KJ7OLD")?.contains("Could not save") == true)
     }
 
     // MARK: Databases

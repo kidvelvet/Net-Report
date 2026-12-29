@@ -43,13 +43,6 @@ struct WindowCloseInterceptor: NSViewRepresentable {
         // environment along with it.
         let proxy = context.coordinator
         view.onUpdate = { window in
-            // A sheet turns off Quit, and the check-in window is one: it is up
-            // for most of a net. A notice on a sheet is another.
-            var sheet = window.attachedSheet
-            while let each = sheet {
-                each.preventsApplicationTerminationWhenModal = false
-                sheet = each.attachedSheet
-            }
             // Keep whatever delegate SwiftUI installed and forward everything
             // except the one method we care about.
             guard window.delegate !== proxy else { return }
@@ -89,7 +82,7 @@ private final class WindowAttachingView: NSView {
         guard let window else { return }
         onUpdate?(window)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: window)
+            self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: nil)
         // macOS greys the close button out while a sheet is up, and won't have
         // it enabled, so a click there is acted on here instead.
         clicks = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak window] event in
@@ -104,7 +97,12 @@ private final class WindowAttachingView: NSView {
     }
 
     @objc private func windowDidUpdate(_ notification: Notification) {
-        if let window { onUpdate?(window) }
+        guard let updated = notification.object as? NSWindow else { return }
+        // A sheet turns off Quit, whichever window it is on, and the check-in
+        // window is one: it is up for most of a net. A notice on a sheet is
+        // another.
+        updated.attachedSheet?.preventsApplicationTerminationWhenModal = false
+        if updated === window { onUpdate?(updated) }
     }
 }
 

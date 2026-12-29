@@ -26,27 +26,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var session: NetSession?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let session = Self.session else { return .terminateNow }
         // A cell still being typed in hasn't been left, so hasn't been saved.
-        // If it can't be, say so; quitting again goes ahead without it.
-        guard Self.session?.commitOperatorEdit() != false else { return .terminateCancel }
-        if let session = Self.session, session.additions.waitingCount > 0 {
-            let n = session.additions.waitingCount
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Save the operators you were adding?"
-            alert.informativeText = "\(n) in Add Operators \(n == 1 ? "hasn't" : "haven't") been saved to the directory yet."
-            alert.addButton(withTitle: "Save")
-            alert.addButton(withTitle: "Discard")
-            alert.addButton(withTitle: "Cancel")
-            switch alert.runModal() {
-            case .alertFirstButtonReturn:  guard session.writeAdditions() else { return .terminateCancel }
-            case .alertSecondButtonReturn: session.additions.clear()
-            default:                       return .terminateCancel
-            }
-        }
+        if let problem = session.commitOperatorEdits(), !Self.quitAnyway(despite: problem) { return .terminateCancel }
+        // Closing the net comes back here when it is done, so it is asked about
+        // first. With nothing to lose, quitting is just that.
+        return session.mayGiveUpNet(to: .quit) && session.mayGiveUpAdditions() ? .terminateNow : .terminateCancel
+    }
 
-        // With nothing to lose, quitting is just that.
-        return Self.session?.mayGiveUpNet(to: .quit) == false ? .terminateCancel : .terminateNow
+    private static func quitAnyway(despite problem: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Quit without saving what you typed?"
+        alert.informativeText = problem
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Quit Without Saving").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }
 

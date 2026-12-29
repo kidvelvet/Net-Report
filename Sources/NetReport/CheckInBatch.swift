@@ -125,6 +125,25 @@ final class CheckInBatch {
             call.trimmingCharacters(in: .whitespaces).uppercased()
         }
 
+        /// A directory entry with what this row has to add to it: the cells typed
+        /// by hand, and what QRZ said if it was asked. The rest was only copied
+        /// from the directory, which may have something newer by now.
+        func updating(_ known: UserEntry) -> UserEntry {
+            var entry = known
+            (entry.firstName, entry.lastName) = known.splitName
+            for field in Field.allCases {
+                let value = self[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
+                if typed.contains(field) || lookup == .qrz && field.isFromRecord && !value.isEmpty {
+                    entry[keyPath: field.entryKeyPath] = value
+                }
+            }
+            if (entry.firstName, entry.lastName) != known.splitName {
+                entry.name = .fullName(entry.firstName, entry.lastName)
+            }
+            if lookup == .qrz, !street.isEmpty { entry.street = street }
+            return entry
+        }
+
         /// Everything in the row that is saved, to tell whether it was changed.
         var contents: [String] {
             [normalizedCall, "\(isReceivingStation)", "\(hasAnnouncement)"] + Field.allCases.map { self[keyPath: $0.keyPath] }
@@ -261,7 +280,8 @@ final class CheckInBatch {
     // MARK: Typing
 
     func type(_ value: String, in field: Field, of id: Row.ID) {
-        guard let i = index(id) else { return }
+        // A cell reports its text once more on being left. That isn't typing.
+        guard let i = index(id), rows[i][keyPath: field.keyPath] != value else { return }
         rows[i].type(value, in: field)
         addBlankRows()
     }
@@ -319,6 +339,12 @@ final class CheckInBatch {
         found[call] = nil
         lookups.removeValue(forKey: id)?.cancel()
         lookups[id] = Task { await askQRZ(about: call, for: id) }
+    }
+
+    /// Bring what was filled in from the directory up to date, for a grid that
+    /// was put away and is being shown again.
+    func refillFromDirectory() {
+        for i in rows.indices where rows[i].lookup == .local { _ = fillFromDirectory(i) }
     }
 
     /// Wait until every row has had its lookup, starting any that are still

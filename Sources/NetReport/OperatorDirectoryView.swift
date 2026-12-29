@@ -36,14 +36,11 @@ struct OperatorGrid: View {
     @State private var refreshing: String?
     @State private var problem: String?
 
-    struct Cell: Hashable {
-        var call: String
-        var field: CheckInBatch.Field
-    }
+    typealias Cell = NetSession.DirectoryCell
 
     var body: some View {
         VStack(spacing: 0) {
-            if let problem {
+            if let problem = session.operatorEditProblem ?? problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -74,8 +71,8 @@ struct OperatorGrid: View {
             }
             .background(Color(nsColor: .textBackgroundColor))
         }
-        .onChange(of: focus) { session.commitOperatorEdit() }
-        .onDisappear { session.commitOperatorEdit() }
+        .onChange(of: focus) { session.commitOperatorEdits() }
+        .onDisappear { session.commitOperatorEdits() }
     }
 
     private func header(_ widths: GridWidths) -> some View {
@@ -200,20 +197,24 @@ private struct OperatorCell: View {
         }
     }
 
+    private var cell: OperatorGrid.Cell { OperatorGrid.Cell(call: entry.callSign, field: field) }
+
+    /// What is being typed; or was, if it hasn't been saved; or what is saved.
+    private var shown: String { (isFocused ? draft : nil) ?? session.heldText(in: cell) ?? saved }
+
     var body: some View {
-        TextField("", text: Binding(get: { draft ?? saved }, set: { text in
-            guard text != draft ?? saved else { return }
+        TextField("", text: Binding(get: { shown }, set: { text in
+            guard text != shown else { return }
             draft = text
-            session.holdOperatorEdit(text, in: field, of: entry.callSign)
+            session.holdOperatorEdit(text, in: cell)
             // The field reports its text once more as editing ends, which can
             // be after it has lost focus.
-            if !isFocused { session.commitOperatorEdit() }
+            if !isFocused { session.commitOperatorEdits() }
         }))
         .font(.system(size: size))
         .modifier(GridCellStyle(isFocused: isFocused, wraps: false))
         .accessibilityLabel("\(field.title), \(entry.callSign)")
-        .onChange(of: isFocused) { if !isFocused { draft = nil } }
-        .onChange(of: saved) { if !isFocused { draft = nil } }
+        .onChange(of: isFocused) { draft = nil }
     }
 }
 
@@ -267,5 +268,6 @@ struct AddOperatorsView: View {
         }
         .padding(20)
         .frame(minWidth: GridWidths.window(for: size) - 60, minHeight: 420, idealHeight: 520)
+        .onAppear { session.additions.refillFromDirectory() }
     }
 }

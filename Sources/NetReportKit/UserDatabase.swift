@@ -269,7 +269,8 @@ public final class UserDatabase: SQLiteStore {
     }
 
     /// Cache the address fields from a QRZ lookup **without** disturbing a
-    /// nickname or notes the operator already entered locally.
+    /// nickname or notes the operator already entered locally, or replacing
+    /// anything with the "Unknown" that stands for what QRZ doesn't have.
     public func saveDirectoryInfo(_ record: HamRecord, at date: Date = Date()) throws {
         let stmt = try prepare("""
             INSERT INTO users
@@ -277,10 +278,14 @@ public final class UserDatabase: SQLiteStore {
                street, city, county, state, notes, updated_at)
             VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, '', ?)
             ON CONFLICT(call_sign) DO UPDATE SET
-              name = excluded.name, first_name = excluded.first_name,
-              last_name = excluded.last_name, street = excluded.street,
-              city = excluded.city, county = excluded.county,
-              state = excluded.state, updated_at = excluded.updated_at;
+              first_name = CASE WHEN excluded.name IN ('', 'Unknown') THEN first_name ELSE excluded.first_name END,
+              last_name  = CASE WHEN excluded.name IN ('', 'Unknown') THEN last_name ELSE excluded.last_name END,
+              name   = COALESCE(NULLIF(NULLIF(excluded.name, ''), 'Unknown'), name),
+              street = COALESCE(NULLIF(NULLIF(excluded.street, ''), 'Unknown'), street),
+              city   = COALESCE(NULLIF(NULLIF(excluded.city, ''), 'Unknown'), city),
+              county = COALESCE(NULLIF(NULLIF(excluded.county, ''), 'Unknown'), county),
+              state  = COALESCE(NULLIF(NULLIF(excluded.state, ''), 'Unknown'), state),
+              updated_at = excluded.updated_at;
             """)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, Self.normalize(record.callSign))
