@@ -712,7 +712,7 @@ private struct CloseNetView: View {
                 Button("Cancel") { session.cancelClosing() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(session.quitsAfterClosing ? "Create Reports and Quit" : "Create Reports") {
+                Button(createTitle) {
                     if let additional { Task { await session.closeNet(additionalTraffic: additional, numbering: numbering) } }
                 }
                 .buttonStyle(.borderedProminent)
@@ -725,6 +725,14 @@ private struct CloseNetView: View {
         .onAppear {
             answer = String(session.additionalTraffic)
             isFocused = true
+        }
+    }
+
+    private var createTitle: String {
+        switch session.afterClosing {
+        case .quit:   "Create Reports and Quit"
+        case .newNet: "Create Reports and Start New Net"
+        case nil:     "Create Reports"
         }
     }
 

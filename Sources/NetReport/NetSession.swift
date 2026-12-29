@@ -77,11 +77,10 @@ final class NetSession {
     // MARK: Closing the net
     /// True while the question about additional traffic is up.
     private(set) var isClosingNet = false
-    /// True when the net is being closed in order to quit, which then follows
-    /// once its reports are saved.
-    private(set) var quitsAfterClosing = false
-    /// True once that has happened, so quitting doesn't ask again.
-    private(set) var closedToQuit = false
+    /// What the net is being closed in order to do. It follows once the reports
+    /// are saved.
+    private(set) var afterClosing: NextStep?
+    enum NextStep { case quit, newNet }
     /// Replaced in tests, which mustn't quit.
     @ObservationIgnored var quit: @MainActor () -> Void = { NSApplication.shared.terminate(nil) }
 
@@ -1137,17 +1136,17 @@ final class NetSession {
 
     func cancelClosing() {
         isClosingNet = false
-        quitsAfterClosing = false
+        afterClosing = nil
     }
 
-    /// Close Net First, when quitting: the same question as the Close Net
-    /// button, and the app quits once the reports are saved. When something is
-    /// missing it says what, and quitting is called off.
-    func closeNetThenQuit() {
-        quitsAfterClosing = true
+    /// Close Net First: the same question as the Close Net button, and `next`
+    /// follows once the reports are saved. When something is missing it says
+    /// what, and `next` is called off.
+    func closeNet(then next: NextStep) {
+        afterClosing = next
         guard !isGeneratingReport else { return }       // being closed already
         presentCloseNet()
-        if !isClosingNet { quitsAfterClosing = false }
+        if !isClosingNet { afterClosing = nil }
     }
 
     /// The answer to that question: create the reports with it. When the net was
@@ -1156,12 +1155,14 @@ final class NetSession {
         self.additionalTraffic = min(max(additionalTraffic, Self.trafficRange.lowerBound), Self.trafficRange.upperBound)
         isClosingNet = false
         let saved = await generateReport(numbering: numbering)
-        guard quitsAfterClosing else { return }
-        quitsAfterClosing = false
+        guard let next = afterClosing else { return }
+        afterClosing = nil
         guard saved else { return }                     // the reason is on screen
-        closedToQuit = true
-        quit()
-        closedToQuit = false                            // still here: something else called it off
+        // Both ask again if the net changed while the report was being made.
+        switch next {
+        case .quit:   quit()
+        case .newNet: startNewNet()
+        }
     }
 
     /// Write the check-in list and net report PDFs and log the message, or
@@ -1303,61 +1304,24 @@ final class NetSession {
     /// clicks would otherwise log two messages.
     private var isGeneratingReport = false
 
-    /// True when quitting now would lose work: check-ins are logged and the
-    /// last report (if any) no longer matches them.
+    /// True when giving up the net now would lose work: check-ins are logged and
+    /// the last report (if any) no longer matches them, or something typed
+    /// hasn't been submitted.
     ///
     /// Compared by content rather than "has a report been made": check-ins
     /// added after a report was made used to be silently discarded on quit,
     /// because one report had already been made.
     var hasUnsavedNet: Bool {
-        netStarted && (batch.waitingCount > 0
+        netStarted && (batch.waitingCount > 0 || hasUnsavedEdit
                        || !checkIns.isEmpty && currentFingerprint != reportedFingerprint)
     }
 
-    /// Write both PDFs for an in-progress net before New Net replaces it.
-    ///
-    /// Synchronous, so there is no QRZ round trip — the receiving station is
-    /// resolved from the local directory only — and a missing receiving station
-    /// is tolerated rather than refused, because rescuing the check-in list
-    /// matters more than a complete NTS form.
-    @discardableResult
-    func saveUnsavedReports(numbering: MessageNumbering = .keep) -> Bool {
-        // Re-checked here, not just when the dialog opened: a report
-        // already in flight can finish while it is up.
-        guard hasUnsavedNet else { return true }
-        // Taken down but not submitted is still checked in. Saved as they stand:
-        // there is no waiting for a lookup here.
-        logBatch()
-        let receiver = receivingStation.trimmingCharacters(in: .whitespaces).uppercased()
-        let receivingRecord = userDatabase.find(callSign: receiver)?.record
-
-        let earlier = numbering == .keep ? replaceableReport : nil
-        do {
-            let result = try NetReportBuilder.generate(
-                userCallSign: operatorCallSign,
-                userRecord: currentOperatorRecord,
-                receivingStation: receiver,
-                receivingRecord: receivingRecord,
-                receivingNickname: receivingNickname,
-                checkIns: checkIns,
-                trafficMessages: trafficTotal,
-                outputDirectory: outputDirectory,
-                checkinListDirectory: checkinListDirectoryOverride,
-                netReportsDirectory: netReportsDirectoryOverride,
-                database: database,
-                replacing: earlier
-            )
-            lastResult = result
-            reportedFingerprint = currentFingerprint
-            refreshSetupState()
-            append(log: "Saved — check-in list: \(result.checkinListURL.path)")
-            append(log: "Saved — net report: \(result.netReportURL.path)")
-            logBackups(of: earlier, in: result)
-            return true
-        } catch {
-            errorMessage = "Could not save the reports: \(error.localizedDescription)"
-            return false
-        }
+    /// A logged check-in opened for changing, and changed, but not saved.
+    private var hasUnsavedEdit: Bool {
+        guard let edit, let row = edit.rows.first,
+              let checkIn = checkIns.first(where: { $0.id == edit.editing }) else { return false }
+        return row.contents != CheckInBatch.Row(
+            editing: checkIn, isReceivingStation: isReceivingStation(checkIn.callSign)).contents
     }
 
     func revealOutputFolder() {
@@ -1365,81 +1329,70 @@ final class NetSession {
         NSWorkspace.shared.activateFileViewerSelecting([outputDirectory])
     }
 
-    private var checkInsDescribed: String {
-        let n = totalCheckins, waiting = batch.waitingCount
-        let count = "\(n) check-in\(n == 1 ? "" : "s")"
-        return waiting > 0 ? count + " and \(waiting) more not yet submitted" : count
-    }
+    // MARK: - Giving up the net
 
-    /// What is asked when quitting with a net that hasn't been closed, or has
+    struct CloseQuestion { var title, details, discard: String }
+    enum CloseAnswer { case closeFirst, discard, cancel }
+
+    /// What is asked before giving up a net that hasn't been closed, or has
     /// changed since it was.
-    var quitQuestion: (title: String, details: String) {
-        let next = nextMessageNumber
+    func closeQuestion(before next: NextStep) -> CloseQuestion {
+        let (what, doing) = next == .quit ? ("quitting", "Quitting") : ("starting a new net", "Starting a new net")
+        let discard = next == .quit ? "Quit Without Saving" : "Start Without Saving"
+        let number = nextMessageNumber, n = totalCheckins, waiting = batch.waitingCount
+        var count = "\(n) check-in\(n == 1 ? "" : "s")"
+        if waiting > 0 { count += " and \(waiting) more not yet submitted" }
+
         guard let last = replaceableReport else {
-            return ("Close the net before quitting?",
-                    "The net has \(checkInsDescribed) and has not been closed.\n\n"
-                    + "Closing it saves the NTS form and the check-in list as message #\(next). Quitting without "
-                    + "saving keeps neither, and #\(next) stays the next message number.")
+            return CloseQuestion(
+                title: "Close the net before \(what)?",
+                details: "The net has \(count) and has not been closed.\n\n"
+                    + "Closing it saves the NTS form and the check-in list as message #\(number). \(doing) without "
+                    + "saving keeps neither, and #\(number) stays the next message number.",
+                discard: discard)
         }
-        return ("Close the net again before quitting?",
-                "The net has changed since message #\(last.messageNumber) was saved. It now has \(checkInsDescribed).\n\n"
-                + "Closing it again saves the changes, and you can keep #\(last.messageNumber) or use #\(next). "
-                + "Quitting without saving leaves message #\(last.messageNumber) as it was.")
+        return CloseQuestion(
+            title: "Close the net again before \(what)?",
+            details: "The net has changed since message #\(last.messageNumber) was saved. It now has \(count).\n\n"
+                + "Closing it again saves the changes, and you can keep #\(last.messageNumber) or use #\(number). "
+                + "\(doing) without saving leaves message #\(last.messageNumber) as it was.",
+            discard: discard)
     }
 
-    /// How the unsaved work is described in the New Net prompt.
-    var unsavedNetSummary: String {
-        let count = checkInsDescribed
-        // Saving from that prompt doesn't ask about traffic, so say what the
-        // report will show.
-        let traffic = "The net report would show traffic \(trafficTotal)."
-        guard let last = lastResult else {
-            return "A net is in progress with \(count). It has not been closed yet. \(traffic)"
-        }
-        return "The net has changed since message #\(last.messageNumber) was saved: it now has \(count). \(traffic)"
-    }
-
-    /// Ask whose message number a net already reported should use, for the
-    /// New Net prompt; Close Net asks along with its own question. Nil when
-    /// the operator would rather not save after all.
-    func askNumbering() -> MessageNumbering? {
-        guard let earlier = replaceableReport else { return .new }
+    static func ask(_ question: CloseQuestion) -> CloseAnswer {
         let alert = NSAlert()
-        alert.messageText = "This net was already reported as message #\(earlier.messageNumber)."
-        alert.informativeText = "Keep that number and update the report, or make this a new message? "
-            + "If you keep it, the original PDFs are saved as backups."
-        alert.addButton(withTitle: "Keep #\(earlier.messageNumber)")
-        alert.addButton(withTitle: "Use New #\(nextMessageNumber)")
+        alert.alertStyle = .warning
+        alert.messageText = question.title
+        alert.informativeText = question.details
+        alert.addButton(withTitle: "Close Net First")
+        alert.addButton(withTitle: question.discard).hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
-        case .alertFirstButtonReturn:  return .keep
-        case .alertSecondButtonReturn: return .new
-        default:                       return nil
+        case .alertFirstButtonReturn:  return .closeFirst
+        case .alertSecondButtonReturn: return .discard
+        default:                       return .cancel
+        }
+    }
+
+    /// Whether to go ahead with `next` now, asking first if that would lose
+    /// work. False also when the net is to be closed first: that has questions
+    /// of its own and may wait on QRZ, and `next` follows by itself.
+    func mayGiveUpNet(to next: NextStep,
+                      ask: @MainActor (CloseQuestion) -> CloseAnswer = NetSession.ask) -> Bool {
+        guard hasUnsavedNet else { return true }
+        switch ask(closeQuestion(before: next)) {
+        case .closeFirst:
+            closeNet(then: next)
+            return false
+        case .discard: return true
+        case .cancel:  return false
         }
     }
 
     /// File ▸ New Net. Clearing a net is as final as quitting, so it asks the
-    /// same question first instead of silently discarding the check-ins.
-    func startNewNet() {
-        if hasUnsavedNet {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Start a new net?"
-            alert.informativeText = unsavedNetSummary + " Saving writes both the check-in "
-                + "list and the net report first; otherwise the check-in list is discarded."
-            alert.addButton(withTitle: "Save Reports & Start New")
-            alert.addButton(withTitle: "Discard & Start New")
-            alert.addButton(withTitle: "Cancel")
-            switch alert.runModal() {
-            case .alertFirstButtonReturn:
-                guard let numbering = askNumbering(), saveUnsavedReports(numbering: numbering) else { return }
-            case .alertSecondButtonReturn:
-                break
-            default:
-                return
-            }
-        }
-        resetNet()
+    /// same question first.
+    func startNewNet(ask: @MainActor (CloseQuestion) -> CloseAnswer = NetSession.ask) {
+        if mayGiveUpNet(to: .newNet, ask: ask) { resetNet() }
     }
 
     func resetNet() {

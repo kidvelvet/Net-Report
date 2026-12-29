@@ -18,8 +18,8 @@
 
 import SwiftUI
 
-/// Confirms before the app quits. Check-ins live in memory until the net is
-/// closed, so quitting mid-net offers to close it first.
+/// Asks before quitting would lose something. Check-ins live in memory until
+/// the net is closed, so quitting mid-net offers to close it first.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Set by the app at launch so the prompt can describe what's at stake.
@@ -44,48 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // A net that hasn't been closed, or has changed since, is the only case
-        // where quitting loses work.
-        if let session = Self.session, session.hasUnsavedNet {
-            let question = session.quitQuestion
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = question.title
-            alert.informativeText = question.details
-            alert.addButton(withTitle: "Close Net First")
-            alert.addButton(withTitle: "Quit Without Saving").hasDestructiveAction = true
-            alert.addButton(withTitle: "Cancel")
-            switch alert.runModal() {
-            case .alertFirstButtonReturn:
-                // Closing has questions of its own, and may wait on QRZ. The
-                // session quits again when it is done.
-                session.closeNetThenQuit()
-                return .terminateCancel
-            case .alertSecondButtonReturn:
-                return .terminateNow
-            default:
-                return .terminateCancel
-            }
-        }
-        // Quitting was the point of closing the net, so don't ask twice.
-        if Self.session?.closedToQuit == true { return .terminateNow }
-
-        let alert = NSAlert()
-        alert.messageText = "Quit Net Report?"
-        if let session = Self.session, session.netStarted, session.totalCheckins > 0 {
-            let n = session.totalCheckins
-            alert.alertStyle = .informational
-            alert.informativeText = "A net is still open with \(n) check-in"
-                + "\(n == 1 ? "" : "s"). Your reports are already saved; the check-in list "
-                + "itself is not kept after quitting."
-        } else {
-            alert.alertStyle = .informational
-            alert.informativeText = "Your databases and saved reports are already on disk."
-        }
-
-        alert.addButton(withTitle: "Quit")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        // With nothing to lose, quitting is just that.
+        return Self.session?.mayGiveUpNet(to: .quit) == false ? .terminateCancel : .terminateNow
     }
 }
 

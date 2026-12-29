@@ -38,12 +38,13 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
 - **NTS checkbox** — tick it on any check-in and that operator (only one can be)
   becomes the station receiving the NTS form; their call sign and nickname fill
   the report automatically.
-- **Close the net before quitting** — the red close button quits the app, as
-  **Quit** does. If the net hasn't been closed, or has changed since, you are asked
-  first. **Close Net First** is the same as **Close Net…**: it saves the NTS form
-  and the check-in list, uses the next message number, and then quits. **Quit
-  Without Saving** keeps neither and leaves the message number for next time.
-  Details already saved in the operator directory stay there either way.
+- **Close the net first** — the red close button quits the app, as **Quit** does.
+  If the net hasn't been closed, or has changed since, both ask first, and so does
+  **New Net**. **Close Net First** is the same as **Close Net…**: it saves the NTS
+  form and the check-in list and uses the next message number, and then quits or
+  starts the new net. **Quit** or **Start Without Saving** keeps neither and leaves
+  the message number for next time. Details already saved in the operator
+  directory stay there either way.
 - **Announcements** — tick **Announcement** on a row to flag a
   station with an announcement or QST. Flagged rows get a 📣 marker in the
   check-in table and a `★ ANNOUNCEMENT` marker in the activity log, and

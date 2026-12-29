@@ -281,9 +281,8 @@ final class NetSessionTests {
         session.closeCheckIns()
         #expect(session.batch.waitingCount == 1)
         #expect(session.hasUnsavedNet)
-        #expect(session.saveUnsavedReports())            // as New Net does
+        await session.submitCheckIns()
         #expect(session.checkIns.last?.callSign == "K7ABC")
-        #expect(session.batch.waitingCount == 0)
     }
 
     @Test func reportWaitsForUnsubmittedCheckIns() async {
@@ -315,14 +314,14 @@ final class NetSessionTests {
         }
     }
 
-    @Test func trafficCountedDuringTheNetIsUsedWhenSavingForNewNet() async {
+    @Test func trafficPassedAfterClosingMakesTheNetUnsavedAgain() async {
         let session = await runningNet()
-        session.additionalTraffic += 1
-        session.additionalTraffic += 1
-        #expect(session.unsavedNetSummary.contains("traffic 3"))
-        #expect(session.saveUnsavedReports())
+        session.receivingStation = "W1AW"
+        session.additionalTraffic += 2
+        await session.closeNet(additionalTraffic: session.additionalTraffic)
         #expect(session.lastResult?.nts.line2.hasSuffix("traffic 3") == true)
-        session.additionalTraffic += 1                    // passed after the report was made
+        #expect(!session.hasUnsavedNet)
+        session.additionalTraffic += 1
         #expect(session.hasUnsavedNet)
         session.resetNet()
         #expect(session.additionalTraffic == 0)
@@ -448,7 +447,7 @@ final class NetSessionTests {
         #expect(!session.hasUnsavedNet)
         await checkIn("K7ABC", to: session)
         #expect(session.hasUnsavedNet)
-        #expect(session.saveUnsavedReports())
+        await session.closeNet(additionalTraffic: 0)
         #expect(!session.hasUnsavedNet)
         #expect(session.reportCount == 1)               // the same message, updated
         #expect(session.reportRows().first?.checkins == 2)
@@ -652,9 +651,9 @@ final class NetSessionTests {
         session.presentAddCheckIn()                     // open but empty: must not hide the question
         let number = session.nextMessageNumber
         #expect(session.hasUnsavedNet)
-        #expect(session.quitQuestion.details.contains("message #\(number)"))
-        session.closeNetThenQuit()
-        #expect(session.isClosingNet && session.quitsAfterClosing && session.checkInPage == nil)
+        #expect(session.closeQuestion(before: .quit).details.contains("message #\(number)"))
+        session.closeNet(then: .quit)
+        #expect(session.isClosingNet && session.afterClosing == .quit && session.checkInPage == nil)
         #expect(quits() == 0)                           // not before the reports are saved
         await session.closeNet(additionalTraffic: 2)
         #expect(quits() == 1)
@@ -670,7 +669,7 @@ final class NetSessionTests {
         await checkIn("K7ABC", to: session)
         type("K7DEF", in: session)
         #expect(session.hasUnsavedNet)
-        let question = session.quitQuestion
+        let question = session.closeQuestion(before: .quit)
         #expect(question.details.contains("2 check-ins and 1 more not yet submitted"))
         #expect(question.details.contains("#1 stays the next message number"))
         #expect(savedPDFs.isEmpty)
@@ -687,30 +686,30 @@ final class NetSessionTests {
         #expect(!session.hasUnsavedNet)
         await checkIn("K7ABC", to: session)
         #expect(session.hasUnsavedNet)
-        #expect(session.quitQuestion.details.contains("changed since message #1"))
-        #expect(session.quitQuestion.details.contains("keep #1 or use #2"))
+        #expect(session.closeQuestion(before: .quit).details.contains("changed since message #1"))
+        #expect(session.closeQuestion(before: .quit).details.contains("keep #1 or use #2"))
     }
 
     /// Closing for its own sake afterwards must not quit the app.
     @Test func quittingIsCalledOffWhenTheNetCannotBeClosedYet() async {
         let session = await runningNet()
         let quits = countingQuits(session)
-        session.closeNetThenQuit()                      // no receiving station
-        #expect(!session.isClosingNet && !session.quitsAfterClosing)
+        session.closeNet(then: .quit)                      // no receiving station
+        #expect(!session.isClosingNet && session.afterClosing == nil)
         #expect(session.errorMessage?.contains("receiving") == true)
         session.receivingStation = "W1AW"
 
         type("K7ABC", in: session)
-        session.closeNetThenQuit()                      // someone not yet submitted
-        #expect(session.checkInPage == .summary && !session.quitsAfterClosing)
+        session.closeNet(then: .quit)                      // someone not yet submitted
+        #expect(session.checkInPage == .summary && session.afterClosing == nil)
         await session.submitCheckIns(thenClose: true)
 
         session.presentEditCheckIn(id: session.checkIns[1].id)
-        session.closeNetThenQuit()                      // a check-in half changed
-        #expect(session.edit != nil && !session.isClosingNet && !session.quitsAfterClosing)
+        session.closeNet(then: .quit)                      // a check-in half changed
+        #expect(session.edit != nil && !session.isClosingNet && session.afterClosing == nil)
         session.cancelEdit()
 
-        session.closeNetThenQuit()
+        session.closeNet(then: .quit)
         session.cancelClosing()                         // thought better of it
         session.presentCloseNet()
         await session.closeNet(additionalTraffic: 0)
@@ -723,11 +722,11 @@ final class NetSessionTests {
         let quits = countingQuits(session)
         session.receivingStation = "W1AW"
         session.setNetReportsDirectory(URL(fileURLWithPath: "/dev/null/reports"))
-        session.closeNetThenQuit()
+        session.closeNet(then: .quit)
         await session.closeNet(additionalTraffic: 0)
         #expect(quits() == 0)
         #expect(session.errorMessage?.contains("Failed") == true)
-        #expect(session.hasUnsavedNet && !session.quitsAfterClosing)
+        #expect(session.hasUnsavedNet && session.afterClosing == nil)
         #expect(session.nextMessageNumber == 1)
     }
 
@@ -740,12 +739,88 @@ final class NetSessionTests {
         FakeQRZ.holdLookups()
         let closing = Task { await session.closeNet(additionalTraffic: 0) }
         try await until { FakeQRZ.waitingCount == 1 }
-        session.closeNetThenQuit()
+        session.closeNet(then: .quit)
         #expect(!session.isClosingNet && quits() == 0)
         FakeQRZ.releaseLookups()
         await closing.value
         #expect(quits() == 1)
         #expect(session.reportCount == 1)
+    }
+
+    /// Only a net that would be lost is worth a question.
+    @Test func quittingWithNothingToSaveIsImmediate() async {
+        let session = await runningNet()
+        AppDelegate.session = session
+        defer { AppDelegate.session = nil }
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        let app = AppDelegate()
+        #expect(app.applicationShouldTerminate(.shared) == .terminateNow)
+        session.resetNet()
+        #expect(app.applicationShouldTerminate(.shared) == .terminateNow)
+    }
+
+    @Test func aHalfChangedCheckInCountsAsUnsaved() async throws {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        session.presentEditCheckIn(id: session.checkIns[0].id)
+        #expect(!session.hasUnsavedNet)                 // only looked at
+        let edit = try #require(session.edit)
+        edit.type("Mobile", in: .notes, of: edit.rows[0].id)
+        #expect(session.hasUnsavedNet)
+        session.cancelEdit()
+        #expect(!session.hasUnsavedNet)
+    }
+
+    // MARK: New Net
+
+    /// Answers the question, counting how often it was asked.
+    private final class Asked {
+        var questions: [NetSession.CloseQuestion] = []
+        let answer: NetSession.CloseAnswer
+        init(_ answer: NetSession.CloseAnswer) { self.answer = answer }
+        func callAsFunction(_ question: NetSession.CloseQuestion) -> NetSession.CloseAnswer {
+            questions.append(question)
+            return answer
+        }
+    }
+
+    @Test func newNetCanCloseTheOldOneFirst() async {
+        let session = await runningNet()
+        let quits = countingQuits(session), asked = Asked(.closeFirst)
+        session.startNewNet { asked($0) }               // no receiving station yet
+        #expect(session.netStarted && !session.isClosingNet && session.afterClosing == nil)
+        session.receivingStation = "W1AW"
+        session.startNewNet { asked($0) }
+        #expect(asked.questions.last?.title == "Close the net before starting a new net?")
+        #expect(asked.questions.last?.discard == "Start Without Saving")
+        #expect(session.isClosingNet && session.afterClosing == .newNet && session.netStarted)
+        await session.closeNet(additionalTraffic: 1)
+        #expect(!session.netStarted && session.checkIns.isEmpty && session.afterClosing == nil)
+        #expect(session.reportRows().map(\.trafficMessages) == [2])
+        #expect(session.nextMessageNumber == 2)
+        #expect(savedPDFs.count == 2)
+        #expect(quits() == 0)
+    }
+
+    @Test func newNetWithoutSavingOrCancelled() async {
+        let session = await runningNet()
+        let cancel = Asked(.cancel), discard = Asked(.discard)
+        session.startNewNet { cancel($0) }
+        #expect(session.netStarted && session.checkIns.count == 1)
+        session.startNewNet { discard($0) }
+        #expect(!session.netStarted && session.checkIns.isEmpty)
+        #expect(savedPDFs.isEmpty && session.nextMessageNumber == 1)
+    }
+
+    @Test func newNetAfterClosingDoesNotAsk() async {
+        let session = await runningNet()
+        let asked = Asked(.cancel)
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        session.startNewNet { asked($0) }
+        #expect(asked.questions.isEmpty && !session.netStarted)
     }
 
     /// SwiftUI installs its own delegate after ours, which left the red button

@@ -19,8 +19,8 @@
 import SwiftUI
 import AppKit
 
-/// Makes the main window's red close button quit the app (after the usual
-/// confirmation) instead of just hiding the window.
+/// Makes the main window's red close button quit the app, asking first if that
+/// would lose anything, instead of just hiding the window.
 ///
 /// By default macOS keeps an app running with no windows, so closing Net Report
 /// left it alive in the Dock and quitting meant right-clicking its icon. Rather
@@ -132,8 +132,8 @@ final class CloseProxy: NSObject, NSWindowDelegate {
         }
         guard siblings.isEmpty else { return true }
 
-        // Ask via the app delegate's confirmation. Returning false leaves the
-        // window untouched; if the user confirms, the app terminates anyway.
+        // The app delegate asks if anything would be lost. Returning false leaves
+        // the window untouched; otherwise the app terminates anyway.
         NSApplication.shared.terminate(nil)
         return false
     }

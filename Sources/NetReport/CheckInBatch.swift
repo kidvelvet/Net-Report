@@ -117,6 +117,11 @@ final class CheckInBatch {
 
         var normalizedCall: String { callSign.trimmingCharacters(in: .whitespaces).uppercased() }
 
+        /// Everything in the row that is saved, to tell whether it was changed.
+        var contents: [String] {
+            [normalizedCall, "\(isReceivingStation)", "\(hasAnnouncement)"] + Field.allCases.map { self[keyPath: $0.keyPath] }
+        }
+
         var isBlank: Bool {
             normalizedCall.isEmpty && !isReceivingStation && !hasAnnouncement
                 && Field.allCases.allSatisfy { self[keyPath: $0.keyPath].trimmingCharacters(in: .whitespaces).isEmpty }
