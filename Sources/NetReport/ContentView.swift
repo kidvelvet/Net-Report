@@ -24,8 +24,51 @@ struct ContentView: View {
     @State private var selection: Set<UUID> = []
 
     var body: some View {
-        @Bindable var session = session
+        Group {
+            if session.needsDatabaseChoice { DatabaseChoiceView() } else { net }
+        }
+        .overlay(alignment: .bottom) {
+            if session.isBusy {
+                ProgressView().controlSize(.small).padding(8)
+                    .background(.thinMaterial, in: Capsule())
+                    .padding(.bottom, 8)
+            }
+        }
+        // While a sheet is up the window can't show an alert of its own — it
+        // would wait, invisibly, until the sheet closed — so the sheet shows it.
+        .sessionAlert(when: activeSheet == nil)
+        .sheet(item: Binding(
+            get: { activeSheet },
+            set: { newValue in
+                // Only one sheet shows at a time; dismissing means "skip this step".
+                guard newValue == nil else { return }
+                switch activeSheet {
+                case .checkIns:       session.closeCheckIns()
+                case .editCheckIn:    session.cancelEdit()
+                case .closeNet:       session.cancelClosing()
+                case .firstRunSetup:  session.completeFirstRunSetup()
+                case .credentials:    session.dismissCredentialsPrompt()
+                case .databaseSetup:  session.skipSetup()
+                case nil:             break
+                }
+            }
+        )) { sheet in
+            Group {
+                switch sheet {
+                case .firstRunSetup:      SetupWizardView()
+                case .credentials:        QRZSignInView()
+                case .databaseSetup:      DatabaseSetupView()
+                case .checkIns(let page): CheckInSheetView(page: page)
+                case .editCheckIn(let batch): EditCheckInView(batch: batch)
+                case .closeNet:           CloseNetView()
+                }
+            }
+            .sessionAlert(when: true)
+        }
+    }
 
+    /// Everything but the opening choice of database.
+    private var net: some View {
         VStack(spacing: 0) {
             OperatorBar()
             Divider()
@@ -72,51 +115,8 @@ struct ContentView: View {
                     .frame(minWidth: 300)
                 }
             } else {
-                ContentUnavailableView(
-                    "Start a Net",
-                    systemImage: "antenna.radiowaves.left.and.right",
-                    description: Text("Enter your call sign above and start the net to begin logging check-ins.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                StartPage()
             }
-        }
-        .overlay(alignment: .bottom) {
-            if session.isBusy {
-                ProgressView().controlSize(.small).padding(8)
-                    .background(.thinMaterial, in: Capsule())
-                    .padding(.bottom, 8)
-            }
-        }
-        // While a sheet is up the window can't show an alert of its own — it
-        // would wait, invisibly, until the sheet closed — so the sheet shows it.
-        .sessionAlert(when: activeSheet == nil)
-        .sheet(item: Binding(
-            get: { activeSheet },
-            set: { newValue in
-                // Only one sheet shows at a time; dismissing means "skip this step".
-                guard newValue == nil else { return }
-                switch activeSheet {
-                case .checkIns:       session.closeCheckIns()
-                case .editCheckIn:    session.cancelEdit()
-                case .closeNet:       session.cancelClosing()
-                case .firstRunSetup:  session.completeFirstRunSetup()
-                case .credentials:    session.dismissCredentialsPrompt()
-                case .databaseSetup:  session.skipSetup()
-                case nil:             break
-                }
-            }
-        )) { sheet in
-            Group {
-                switch sheet {
-                case .firstRunSetup:      SetupWizardView()
-                case .credentials:        QRZSignInView()
-                case .databaseSetup:      DatabaseSetupView()
-                case .checkIns(let page): CheckInSheetView(page: page)
-                case .editCheckIn(let batch): EditCheckInView(batch: batch)
-                case .closeNet:           CloseNetView()
-                }
-            }
-            .sessionAlert(when: true)
         }
     }
 
@@ -124,6 +124,8 @@ struct ContentView: View {
     /// taking check-ins. Whatever else was asked for (a QRZ sign-in from the
     /// File menu, say) appears as soon as it closes.
     private var activeSheet: ActiveSheet? {
+        // The opening page comes before any of these.
+        guard !session.needsDatabaseChoice else { return nil }
         if let batch = session.edit { return .editCheckIn(batch) }
         if let page = session.checkInPage { return .checkIns(page) }
         if session.isClosingNet { return .closeNet }
@@ -151,6 +153,51 @@ struct ContentView: View {
             case .editCheckIn:            return "editCheckIn"
             case .closeNet:               return "closeNet"
             }
+        }
+    }
+}
+
+/// Before a net is started. The directory can be worked on without one.
+private struct StartPage: View {
+    @Environment(NetSession.self) private var session
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ContentUnavailableView {
+                Label("Start a Net", systemImage: "antenna.radiowaves.left.and.right")
+            } description: {
+                Text("Enter your call sign above and start the net to begin logging check-ins.")
+            } actions: {
+                VStack(spacing: 8) {
+                    Text("Not running a net?").foregroundStyle(.secondary)
+                    HStack {
+                        Button("Add Operators…", systemImage: "person.badge.plus") {
+                            openWindow(id: WindowID.databases)
+                            session.isAddingOperators = true
+                        }
+                        Button("Operator Directory…", systemImage: "person.2") {
+                            openWindow(id: WindowID.databases)
+                        }
+                    }
+                    .fixedSize()
+                }
+                .padding(.top, 16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "externaldrive.fill").foregroundStyle(.secondary)
+                Text((session.outputDirectory.path as NSString).abbreviatingWithTildeInPath)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                Text("· \(session.operatorCount) operator\(session.operatorCount == 1 ? "" : "s")")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Choose Another…") { session.chooseDatabaseInteractive() }
+            }
+            .font(.callout)
+            .padding(10)
         }
     }
 }
@@ -323,7 +370,7 @@ private struct DatabasePanel: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack {
-                    Button("Change Folder…") { session.chooseDataFolderInteractive() }
+                    Button("Change Folder…") { session.chooseDatabaseInteractive() }
                     Spacer()
                     // Edit / back up / erase either database in one place.
                     Button("Manage…") { openWindow(id: WindowID.databases) }

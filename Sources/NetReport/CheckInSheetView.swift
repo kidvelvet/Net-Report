@@ -86,7 +86,7 @@ struct CheckInSheetView: View {
             .disabled(session.isSubmitting)
         }
         .padding(20)
-        .frame(minWidth: Widths.window(for: size), minHeight: 420, idealHeight: 520)
+        .frame(minWidth: GridWidths.window(for: size), minHeight: 420, idealHeight: 520)
     }
 }
 
@@ -116,7 +116,7 @@ struct EditCheckInView: View {
         }
         .disabled(session.isSubmitting)
         .padding(20)
-        .frame(minWidth: Widths.window(for: fonts.cgSize(.checkInSheet)), minHeight: 190, idealHeight: 200)
+        .frame(minWidth: GridWidths.window(for: fonts.cgSize(.checkInSheet)), minHeight: 190, idealHeight: 200)
     }
 }
 
@@ -124,11 +124,13 @@ struct EditCheckInView: View {
 
 /// The cells themselves: the same grid on every page, so correcting a call sign
 /// on the summary fills in its row just as typing it did.
-private struct CheckInGrid: View {
+struct CheckInGrid: View {
     @Environment(NetSession.self) private var session
     let batch: CheckInBatch
     let onlyEntered: Bool
     let size: CGFloat
+    /// False when adding to the directory, where nobody is checking in.
+    var isForNet = true
 
     @FocusState private var focus: Cell?
 
@@ -142,7 +144,7 @@ private struct CheckInGrid: View {
 
     var body: some View {
         GeometryReader { space in
-            let widths = Widths(total: space.size.width, size: size)
+            let widths = GridWidths(total: space.size.width, size: size, hasTicks: isForNet)
             VStack(spacing: 0) {
                 header(widths)
                 ScrollViewReader { scroller in
@@ -174,12 +176,14 @@ private struct CheckInGrid: View {
 
     // MARK: Header
 
-    private func header(_ widths: Widths) -> some View {
+    private func header(_ widths: GridWidths) -> some View {
         HStack(spacing: 0) {
-            Text("NTS").frame(width: widths.nts)
-                .help("This station receives the NTS form. Only one can.")
-            Text("Announcement").frame(width: widths.announcement)
-                .help("This station has an announcement or QST to read")
+            if isForNet {
+                Text("NTS").frame(width: widths.nts)
+                    .help("This station receives the NTS form. Only one can.")
+                Text("Announcement").frame(width: widths.announcement)
+                    .help("This station has an announcement or QST to read")
+            }
             title("Call Sign", widths.callSign)
             ForEach(CheckInBatch.Field.allCases, id: \.self) { title($0.title, widths[$0]) }
             Color.clear.frame(width: widths.actions, height: 1)
@@ -197,14 +201,16 @@ private struct CheckInGrid: View {
 
     // MARK: Rows
 
-    private func line(_ row: CheckInBatch.Row, number: Int, _ widths: Widths) -> some View {
+    private func line(_ row: CheckInBatch.Row, number: Int, _ widths: GridWidths) -> some View {
         HStack(spacing: 0) {
-            tick("NTS", number, Binding(get: { row.isReceivingStation },
-                                        set: { batch.setReceivingStation($0, of: row.id) }))
-                .frame(width: widths.nts)
-            tick("Announcement", number, Binding(get: { row.hasAnnouncement },
-                                                 set: { batch.setAnnouncement($0, of: row.id) }))
-                .frame(width: widths.announcement)
+            if isForNet {
+                tick("NTS", number, Binding(get: { row.isReceivingStation },
+                                            set: { batch.setReceivingStation($0, of: row.id) }))
+                    .frame(width: widths.nts)
+                tick("Announcement", number, Binding(get: { row.hasAnnouncement },
+                                                     set: { batch.setAnnouncement($0, of: row.id) }))
+                    .frame(width: widths.announcement)
+            }
 
             HStack(spacing: 2) {
                 let isFocused = focus == Cell(row: row.id, field: nil)
@@ -213,7 +219,7 @@ private struct CheckInGrid: View {
                 TextField("", text: Binding(get: { isFocused ? row.callSign : row.normalizedCall },
                                             set: { batch.typeCallSign($0, of: row.id) }))
                     .font(.system(size: size, weight: .semibold, design: .monospaced))
-                    .modifier(CellStyle(isFocused: isFocused, wraps: false))
+                    .modifier(GridCellStyle(isFocused: isFocused, wraps: false))
                     .focused($focus, equals: Cell(row: row.id, field: nil))
                     .onSubmit { moveDown(from: row, in: nil) }
                     .accessibilityLabel("Call sign, row \(number)")
@@ -229,7 +235,7 @@ private struct CheckInGrid: View {
                                             set: { batch.type($0, in: field, of: row.id) }),
                           axis: onlyEntered ? .vertical : .horizontal)
                     .font(.system(size: size))
-                    .modifier(CellStyle(isFocused: focus == Cell(row: row.id, field: field), wraps: onlyEntered))
+                    .modifier(GridCellStyle(isFocused: focus == Cell(row: row.id, field: field), wraps: onlyEntered))
                     .focused($focus, equals: Cell(row: row.id, field: field))
                     .onSubmit { moveDown(from: row, in: field) }
                     .accessibilityLabel("\(field.title), row \(number)")
@@ -264,14 +270,16 @@ private struct CheckInGrid: View {
     @ViewBuilder
     private func status(_ row: CheckInBatch.Row) -> some View {
         if batch.isRepeat(row) {
-            icon("exclamationmark.triangle.fill", .orange, "Already in this list. Only the first is submitted.")
-        } else if batch.editing == nil, session.isCheckedIn(row.normalizedCall) {
+            icon("exclamationmark.triangle.fill", .orange, "Already in this list. Only the first is saved.")
+        } else if isForNet, batch.editing == nil, session.isCheckedIn(row.normalizedCall) {
             icon("exclamationmark.triangle.fill", .orange, "Already checked in to this net.")
         } else {
             switch row.lookup {
             case .none, .logged:      EmptyView()
             case .searching:          ProgressView().controlSize(.mini)
-            case .local:              icon("internaldrive.fill", .green, "Filled in from your directory.")
+            case .local:
+                icon("internaldrive.fill", .green, isForNet ? "Filled in from your directory."
+                     : "Already in your directory. Saving updates it.")
             case .qrz:                icon("antenna.radiowaves.left.and.right", .blue, "Filled in from QRZ.com.")
             case .notFound(let why):  icon("questionmark.circle.fill", .orange, why)
             }
@@ -310,16 +318,16 @@ private struct CheckInGrid: View {
 
 // MARK: - Layout
 
-/// Column widths. The narrow columns are fixed for their text size; the rest of
+/// Column widths, shared by every grid of operators. The narrow columns are fixed for their text size; the rest of
 /// the width is shared out, most of it to the notes.
-private struct Widths {
+struct GridWidths {
     let nts, announcement, callSign, actions: CGFloat
     private let fields: [CheckInBatch.Field: CGFloat]
 
-    init(total: CGFloat, size: CGFloat) {
+    init(total: CGFloat, size: CGFloat, hasTicks: Bool) {
         let scale = size / 13
-        nts = 40 * scale
-        announcement = 96 * scale
+        nts = hasTicks ? 40 * scale : 0
+        announcement = hasTicks ? 96 * scale : 0
         callSign = 108 * scale
         actions = 52
         let state = 48 * scale
@@ -339,7 +347,7 @@ private struct Widths {
     }
 }
 
-private extension CheckInBatch.Field {
+extension CheckInBatch.Field {
     var title: String {
         switch self {
         case .firstName: return "First Name"
@@ -354,7 +362,7 @@ private extension CheckInBatch.Field {
 }
 
 /// Plain text until it is clicked, then outlined as the active cell.
-private struct CellStyle: ViewModifier {
+struct GridCellStyle: ViewModifier {
     let isFocused: Bool
     let wraps: Bool
 
@@ -370,7 +378,7 @@ private struct CellStyle: ViewModifier {
     }
 }
 
-private extension View {
+extension View {
     func cell(width: CGFloat) -> some View {
         frame(width: width)
             .overlay(alignment: .leading) { Color(nsColor: .gridColor).frame(width: 1) }

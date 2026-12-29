@@ -45,6 +45,19 @@ final class CheckInBatch {
             }
         }
 
+        /// The same column in a directory entry.
+        var entryKeyPath: WritableKeyPath<UserEntry, String> {
+            switch self {
+            case .firstName: return \.firstName
+            case .nickname:  return \.nickname
+            case .lastName:  return \.lastName
+            case .city:      return \.city
+            case .county:    return \.county
+            case .state:     return \.state
+            case .notes:     return \.notes
+            }
+        }
+
         /// Looked up by call sign, as opposed to the operator's own nickname
         /// for them and notes about them.
         var isFromRecord: Bool { self != .nickname && self != .notes }

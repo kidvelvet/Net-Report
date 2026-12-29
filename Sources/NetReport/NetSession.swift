@@ -100,6 +100,11 @@ final class NetSession {
     private(set) var databaseError: String?
     /// True when the database is empty and first-run setup hasn't been completed.
     private(set) var needsDatabaseSetup = false
+    /// True from launch until a database has been chosen. Nothing is open before
+    /// then: what is in `database` and `userDatabase` is an empty stand-in.
+    private(set) var needsDatabaseChoice = false
+    /// Data folders used before, newest first, the current one included.
+    private(set) var recentFolders: [URL] = []
 
     // MARK: QRZ account
     /// Signed-in QRZ user name, for display. Nil when not signed in.
@@ -115,6 +120,7 @@ final class NetSession {
     private(set) var needsFirstRunSetup = false
 
     private static let dataFolderKey = "dataFolder"
+    private static let recentFoldersKey = "recentDataFolders"
     private static let setupCompleteKey = "hasCompletedFirstRunSetup"
     private static let checkinListFolderKey = "checkinListFolder"
     private static let netReportsFolderKey = "netReportsFolder"
@@ -226,11 +232,15 @@ final class NetSession {
         checkinListDirectoryOverride = defaults.url(forKey: Self.checkinListFolderKey)
         netReportsDirectoryOverride = defaults.url(forKey: Self.netReportsFolderKey)
 
-        openDatabase(at: folder)
+        recentFolders = ((defaults.object(forKey: Self.recentFoldersKey) as? [String]) ?? [])
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+
         if restoringLogin { restoreCredentials() }
 
         needsFirstRunSetup = !defaults.bool(forKey: Self.setupCompleteKey)
+        needsDatabaseChoice = !needsFirstRunSetup
         if needsFirstRunSetup {
+            openDatabase(at: folder)
             // The wizard covers sign-in and database setup; suppress the
             // one-off sheets that would otherwise compete with it.
             needsCredentials = false
@@ -488,8 +498,8 @@ final class NetSession {
 
     private func openDatabase(at folder: URL) {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let dbURL = folder.appendingPathComponent("netreport.sqlite")
-        let usersURL = folder.appendingPathComponent("users.sqlite")
+        let dbURL = folder.appendingPathComponent(DataFolder.reportsFile)
+        let usersURL = folder.appendingPathComponent(DataFolder.operatorsFile)
         do {
             database = try NetDatabase(path: dbURL.path)
             userDatabase = try UserDatabase(path: usersURL.path)
@@ -514,13 +524,91 @@ final class NetSession {
         needsDatabaseSetup = databaseError == nil && reportCount == 0 && !database.isSetupDone()
     }
 
-    /// Point the app at a different data folder (local, synced, or on a network
-    /// share) and open the database there.
-    func chooseDataFolder(url: URL) {
-        outputDirectory = url
-        defaults.set(url, forKey: Self.dataFolderKey)
-        openDatabase(at: url)
-        append(log: "Data folder set to \(url.path).")
+    // MARK: Choosing a database
+
+    /// Open the databases in `folder` and use it from now on. What was open
+    /// before stays open when that fails.
+    @discardableResult
+    func useDatabase(at folder: URL) -> Bool {
+        do {
+            let reports = try NetDatabase(path: folder.appendingPathComponent(DataFolder.reportsFile).path)
+            let operators = try UserDatabase(path: folder.appendingPathComponent(DataFolder.operatorsFile).path)
+            commitOperatorEdit()        // into the directory it was typed in
+            database = reports
+            userDatabase = operators
+        } catch {
+            errorMessage = "Could not open the database in \(folder.path): \(error.localizedDescription)"
+            return false
+        }
+        remember(outputDirectory)
+        remember(folder)
+        outputDirectory = folder
+        defaults.set(folder, forKey: Self.dataFolderKey)
+        databaseError = nil
+        needsDatabaseChoice = false
+        refreshSetupState()
+        append(log: "Using the database in \(folder.path).")
+        return true
+    }
+
+    private func remember(_ folder: URL) {
+        let folder = folder.standardizedFileURL
+        recentFolders = Array(([folder] + recentFolders.filter { $0.path != folder.path }).prefix(6))
+        defaults.set(recentFolders.map(\.path), forKey: Self.recentFoldersKey)
+    }
+
+    /// Something to confirm before a folder without databases is used.
+    enum DatabaseOffer: Equatable {
+        case startEmpty(URL)
+        case useBackups(DataFolder.Backups, URL)
+    }
+
+    /// Use a folder the operator picked, after checking it is what they meant:
+    /// a wrong folder should not quietly become a new, empty database.
+    @discardableResult
+    func pickDatabase(at folder: URL, confirm: @MainActor (DatabaseOffer) -> Bool = NetSession.ask) -> Bool {
+        switch DataFolder.inspect(folder) {
+        case .databases:
+            return useDatabase(at: folder)
+        case .empty:
+            guard needsFirstRunSetup || confirm(.startEmpty(folder)) else { return false }
+            return useDatabase(at: folder)
+        case .backups(let backups):
+            guard confirm(.useBackups(backups, folder)) else { return false }
+            do {
+                try DataFolder.makeDatabases(from: backups, in: folder)
+            } catch {
+                errorMessage = "Those backups could not be used: \(error.localizedDescription)"
+                return false
+            }
+            return useDatabase(at: folder)
+        case .readOnly:
+            errorMessage = "Nothing can be saved in \(folder.path), so it can't be used directly. "
+                + "Copy the folder somewhere you can write to, then choose the copy."
+            return false
+        case .unavailable:
+            errorMessage = "\(folder.path) isn't there. If it is on another drive or a share, connect it first."
+            return false
+        }
+    }
+
+    static func ask(_ offer: DatabaseOffer) -> Bool {
+        let alert = NSAlert()
+        switch offer {
+        case .startEmpty(let folder):
+            alert.messageText = "There is no Net Report database in “\(folder.lastPathComponent)”."
+            alert.informativeText = "Start a new, empty one there?"
+            alert.addButton(withTitle: "Start Empty")
+        case .useBackups(let backups, let folder):
+            alert.messageText = "“\(folder.lastPathComponent)” has backup copies, but no database in use."
+            alert.informativeText = "Set up a database there from the newest ones? The backup files "
+                + "themselves are not changed.\n\n"
+                + "Operators: \(backups.operators?.lastPathComponent ?? "none found, so starts empty")\n"
+                + "Reports: \(backups.reports?.lastPathComponent ?? "none found, so starts empty")"
+            alert.addButton(withTitle: "Use These Backups")
+        }
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     // MARK: - First-run setup
@@ -713,9 +801,12 @@ final class NetSession {
 
     // MARK: Logging
 
-    /// Add a row to the net, or replace a check-in with it, and save the
-    /// operator's details to the directory.
-    private func log(_ row: CheckInBatch.Row, replacing id: CheckIn.ID? = nil) {
+    /// Save a row's details to the operator directory, and return them.
+    ///
+    /// A call sign nothing is known about is only written when that was the
+    /// point (`evenIfBare`); a check-in alone doesn't put one in the directory.
+    @discardableResult
+    private func saveDetails(of row: CheckInBatch.Row, evenIfBare: Bool = false) -> UserEntry {
         func cell(_ field: CheckInBatch.Field) -> String {
             row[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -727,15 +818,21 @@ final class NetSession {
             firstName: cell(.firstName), lastName: cell(.lastName), nickname: cell(.nickname),
             street: row.street.isEmpty ? known?.street ?? "" : row.street,
             city: cell(.city), county: cell(.county), state: cell(.state), notes: cell(.notes))
-        // A call sign nobody knows anything about isn't written at all: an
-        // empty row would later pass for a directory hit and block QRZ.
-        if known != nil || entry.hasStationDetails || !entry.nickname.isEmpty || !entry.notes.isEmpty {
+        if evenIfBare || known != nil || entry.hasStationDetails || !entry.nickname.isEmpty || !entry.notes.isEmpty {
             do {
                 try storeOperator(entry, isNew: known == nil)
             } catch {
                 errorMessage = "Could not save to the operator directory: \(error.localizedDescription)"
             }
         }
+        return entry
+    }
+
+    /// Add a row to the net, or replace a check-in with it, and save the
+    /// operator's details to the directory.
+    private func log(_ row: CheckInBatch.Row, replacing id: CheckIn.ID? = nil) {
+        let call = row.normalizedCall
+        let entry = saveDetails(of: row)
 
         let index = id.flatMap { id in checkIns.firstIndex { $0.id == id } }
         // Editing a row must not silently un-tick an announcement already read.
@@ -819,8 +916,8 @@ final class NetSession {
 
         var fileName: String {
             switch self {
-            case .reports:   return "netreport.sqlite"
-            case .operators: return "users.sqlite"
+            case .reports:   return DataFolder.reportsFile
+            case .operators: return DataFolder.operatorsFile
             }
         }
     }
@@ -852,6 +949,76 @@ final class NetSession {
             refreshOperatorCount()
         } catch {
             errorMessage = "Delete failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Editing the directory
+
+    /// Operators being added outside a net. Kept when the window is closed, as
+    /// check-ins being taken are.
+    @ObservationIgnored private(set) lazy var additions = makeBatch()
+    var isAddingOperators = false
+
+    /// Save everyone in the Add Operators grid to the directory only, and leave
+    /// an empty grid for more. Returns what is wrong when they can't be saved.
+    func saveAdditions() async -> String? {
+        guard !isSubmitting else { return nil }
+        if let row = additions.rowMissingCallSign { return "Row \(row) has details but no call sign." }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        let directory = userDatabase
+        await additions.finishLookups()
+        guard directory === userDatabase else { return "The database was changed. Check these, then save again." }
+        writeAdditions()
+        return nil
+    }
+
+    /// The same at once, as they stand, for quitting.
+    func writeAdditions() {
+        // The first of a repeated call sign wins, as in a net.
+        for row in additions.rows where !row.normalizedCall.isEmpty && !additions.isRepeat(row) {
+            saveDetails(of: row, evenIfBare: true)
+        }
+        additions.clear()
+    }
+
+    /// One cell of the directory being typed in. Written when it is left rather
+    /// than at every key, and not observed: only that cell shows it.
+    @ObservationIgnored private var operatorEdit: (call: String, field: CheckInBatch.Field, text: String)?
+
+    func holdOperatorEdit(_ text: String, in field: CheckInBatch.Field, of call: String) {
+        if let held = operatorEdit, held.call != call || held.field != field { commitOperatorEdit() }
+        operatorEdit = (call, field, text)
+    }
+
+    /// Save the cell being typed in, if there is one. Safe to call at any time.
+    func commitOperatorEdit() {
+        guard let edit = operatorEdit else { return }
+        operatorEdit = nil
+        // Read afresh: a check-in may have changed the rest of the row since.
+        guard var entry = userDatabase.find(callSign: edit.call) else { return }
+        (entry.firstName, entry.lastName) = entry.splitName
+        let text = edit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard entry[keyPath: edit.field.entryKeyPath] != text else { return }
+        entry[keyPath: edit.field.entryKeyPath] = text
+        entry.name = .fullName(entry.firstName, entry.lastName)
+        do {
+            try storeOperator(entry, isNew: false)
+        } catch {
+            errorMessage = "Could not save \(edit.call): \(error.localizedDescription)"
+        }
+    }
+
+    /// Fill in a saved operator again from QRZ, keeping the nickname and notes.
+    /// Returns what went wrong, if anything did.
+    func refreshOperator(_ call: String) async -> String? {
+        let directory = userDatabase
+        switch await askQRZ(call) {
+        case .found(let record):
+            if directory === userDatabase { storeDirectoryInfo(record) }
+            return nil
+        case .miss(let why):
+            return why
         }
     }
 
@@ -1243,18 +1410,17 @@ final class NetSession {
 
     // MARK: - Interactive panels (used by both the UI and the File menu)
 
-    func chooseDataFolderInteractive() {
+    func chooseDatabaseInteractive() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         panel.directoryURL = outputDirectory
-        panel.message = "Choose a folder for the Net Report database and PDFs (local, synced, or a network share)."
+        panel.message = "Choose the folder with the Net Report database: on this Mac, a backup drive, "
+            + "a synced folder, or a network share. Reports are saved there too."
         panel.prompt = "Use Folder"
-        if panel.runModal() == .OK, let url = panel.url {
-            chooseDataFolder(url: url)
-        }
+        if panel.runModal() == .OK, let url = panel.url { pickDatabase(at: url) }
     }
 
     private func append(log line: String) {

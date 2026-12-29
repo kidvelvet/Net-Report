@@ -23,17 +23,20 @@ import NetReportKit
 /// directory, review the report log, and back up or erase either one.
 struct DatabaseManagerView: View {
     @Environment(NetSession.self) private var session
+    @Environment(FontSettings.self) private var fonts
 
     @State private var kind: NetSession.DatabaseKind = .operators
+    @State private var search = ""
     @State private var operators: [UserEntry] = []
     @State private var reports: [ReportRecord] = []
-    @State private var operatorSelection: Set<String> = []
     @State private var reportSelection: Set<Int64> = []
     @State private var editingOperator: UserEntry?
     @State private var pendingOperatorDelete: String?
     @State private var pendingReportDelete: ReportRecord?
 
     var body: some View {
+        @Bindable var session = session
+
         VStack(spacing: 0) {
             Picker("Database", selection: $kind) {
                 ForEach(NetSession.DatabaseKind.allCases) { Text($0.rawValue).tag($0) }
@@ -44,17 +47,22 @@ struct DatabaseManagerView: View {
 
             Divider()
 
-            Group {
+            if session.needsDatabaseChoice {
+                ContentUnavailableView("No Database Open", systemImage: "externaldrive",
+                                       description: Text("Choose one in the Net Report window first."))
+                    .frame(maxHeight: .infinity)
+            } else {
                 switch kind {
-                case .operators: operatorTable
+                case .operators: operatorDirectory
                 case .reports:   reportTable
                 }
-            }
 
-            Divider()
-            footer
+                Divider()
+                footer
+            }
         }
-        .frame(minWidth: 640, minHeight: 380)
+        .frame(minWidth: 900, idealWidth: 1140, minHeight: 420, idealHeight: 560)
+        .sheet(isPresented: $session.isAddingOperators) { AddOperatorsView() }
         .onAppear(perform: reload)
         .onChange(of: kind) { _, _ in reload() }
         .onChange(of: session.databaseRevision) { _, _ in reload() }
@@ -79,7 +87,6 @@ struct DatabaseManagerView: View {
             Button("Delete", role: .destructive) {
                 if let call = pendingOperatorDelete {
                     session.deleteOperator(callSign: call)
-                    operatorSelection.remove(call)
                     operators.removeAll { $0.callSign == call }
                 }
                 pendingOperatorDelete = nil
@@ -111,28 +118,42 @@ struct DatabaseManagerView: View {
 
     // MARK: - Tables
 
-    private var operatorTable: some View {
-        Table(operators, selection: $operatorSelection) {
-            TableColumn("Call Sign") { Text($0.callSign).font(.body.monospaced()) }
-                .width(min: 80, ideal: 90)
-            TableColumn("Name", value: \.name)
-            TableColumn("Nickname", value: \.nickname)
-            TableColumn("City", value: \.city)
-            TableColumn("County", value: \.county)
-            TableColumn("State", value: \.state).width(min: 44, ideal: 50)
-            TableColumn("Notes", value: \.notes)
-            TableColumn("Updated", value: \.updatedAt).width(min: 110, ideal: 130)
+    private var operatorDirectory: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("Add Operators…", systemImage: "plus") { session.isAddingOperators = true }
+                    .buttonStyle(.borderedProminent)
+                    .help("Add people you hear, without running a net (⇧⌘K)")
+                Text("Click any cell to change it. Each is saved as you leave it.")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TextField("Search", text: $search, prompt: Text("Search names, places, notes"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 240)
+                FontSizeControl(box: .operatorDirectory)
+            }
+            .padding(12)
+            OperatorGrid(operators: shownOperators, size: fonts.cgSize(.operatorDirectory),
+                         onEdit: { editingOperator = $0 },
+                         onDelete: { pendingOperatorDelete = $0.callSign })
+                .overlay {
+                    if operators.isEmpty {
+                        ContentUnavailableView("No Operators Yet", systemImage: "person.2",
+                                               description: Text("Add Operators, or take check-ins on a net."))
+                    } else if shownOperators.isEmpty {
+                        ContentUnavailableView.search(text: search)
+                    }
+                }
         }
-        .contextMenu(forSelectionType: UserEntry.ID.self) { ids in
-            if ids.count == 1, let id = ids.first {
-                Button("Edit…") { editingOperator = operators.first { $0.id == id } }
-                Divider()
-                Button("Delete…", role: .destructive) { pendingOperatorDelete = id }
-            }
-        } primaryAction: { ids in
-            if ids.count == 1, let id = ids.first {
-                editingOperator = operators.first { $0.id == id }
-            }
+    }
+
+    private var shownOperators: [UserEntry] {
+        let words = search.split(separator: " ")
+        guard !words.isEmpty else { return operators }
+        return operators.filter { entry in
+            let text = [entry.callSign, entry.name, entry.firstName, entry.lastName, entry.nickname,
+                        entry.city, entry.county, entry.state, entry.notes].joined(separator: " ")
+            return words.allSatisfy { text.localizedStandardContains($0) }
         }
     }
 
@@ -177,7 +198,8 @@ struct DatabaseManagerView: View {
     private var countLabel: String {
         switch kind {
         case .operators:
-            return "\(operators.count) operator\(operators.count == 1 ? "" : "s") · \(kind.fileName)"
+            return (shownOperators.count < operators.count ? "\(shownOperators.count) of " : "")
+                + "\(operators.count) operator\(operators.count == 1 ? "" : "s") · \(kind.fileName)"
         case .reports:
             return "\(reports.count) report\(reports.count == 1 ? "" : "s") · \(kind.fileName)"
         }

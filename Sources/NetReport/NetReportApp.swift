@@ -27,6 +27,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var session: NetSession?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A cell still being typed in hasn't been left, so hasn't been saved.
+        Self.session?.commitOperatorEdit()
+        if let session = Self.session, session.additions.waitingCount > 0 {
+            let n = session.additions.waitingCount
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Save the operators you were adding?"
+            alert.informativeText = "\(n) in Add Operators \(n == 1 ? "hasn't" : "haven't") been saved to the directory yet."
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Discard")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:  session.writeAdditions()
+            case .alertSecondButtonReturn: session.additions.clear()
+            default:                       return .terminateCancel
+            }
+        }
+
         let alert = NSAlert()
         alert.messageText = "Quit Net Report?"
 
@@ -114,7 +132,7 @@ struct NetReportApp: App {
 
                 Divider()
 
-                Button("Choose Data Folder…") { session.chooseDataFolderInteractive() }
+                Button("Choose Database…") { session.chooseDatabaseInteractive() }
 
                 Menu("Report Destinations") {
                     Button("Choose Check-in List Folder…") {
@@ -131,17 +149,22 @@ struct NetReportApp: App {
                 }
 
                 Button("Import Net Reports from CSV…") { session.importReportCSVInteractive() }
+                    .disabled(session.needsDatabaseChoice)
                 Button("Import Operators from CSV…") { session.importUserCSVInteractive() }
+                    .disabled(session.needsDatabaseChoice)
 
                 Divider()
 
                 Button("Run Setup Again…") { session.restartFirstRunSetup() }
+                    .disabled(session.needsDatabaseChoice)
             }
 
             // Database management lives under Edit.
             CommandGroup(after: .pasteboard) {
                 Divider()
+                // Nothing is open to edit until a database has been chosen.
                 DatabaseMenuItems(session: session)
+                    .disabled(session.needsDatabaseChoice)
             }
 
             CommandGroup(after: .toolbar) {
@@ -187,6 +210,11 @@ private struct DatabaseMenuItems: View {
     var body: some View {
         Button("Edit Databases…") { openWindow(id: WindowID.databases) }
             .keyboardShortcut("d", modifiers: [.command, .shift])
+        Button("Add Operators…") {
+            openWindow(id: WindowID.databases)
+            session.isAddingOperators = true
+        }
+        .keyboardShortcut("k", modifiers: [.command, .shift])
 
         Menu("Report Database") {
             Button("Edit…") { openWindow(id: WindowID.databases) }

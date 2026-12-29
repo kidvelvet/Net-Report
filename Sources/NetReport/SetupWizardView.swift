@@ -228,7 +228,7 @@ private struct StorageStep: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Choose Folder…") { session.chooseDataFolderInteractive() }
+                    Button("Choose Folder…") { session.chooseDatabaseInteractive() }
                 }
                 .padding(4)
             }

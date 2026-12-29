@@ -140,8 +140,25 @@ final class NetSessionTests {
         "W1AW": .init(first: "Theodore", last: "Marks", city: "Newington", county: "Hartford", state: "CT"),
     ]
 
-    private func signedOut() -> NetSession {
+    /// As the app is when it opens: nothing chosen yet.
+    private func launched() -> NetSession {
         NetSession(defaults: defaults, urlSession: FakeQRZ.session, restoringLogin: false)
+    }
+
+    private func signedOut() -> NetSession {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let session = launched()
+        session.useDatabase(at: folder)
+        return session
+    }
+
+    /// A data folder with one operator in it.
+    private func makeFolder(_ name: String, with call: String) throws -> URL {
+        let url = folder.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try UserDatabase(path: url.appendingPathComponent("users.sqlite").path)
+            .save(UserEntry(callSign: call, name: "Someone Else", city: "Bend"))
+        return url
     }
 
     private func signedIn() async -> NetSession {
@@ -551,7 +568,7 @@ final class NetSessionTests {
         try NetDatabase(path: elsewhere.appendingPathComponent("netreport.sqlite").path)
             .appendReport(messageNumber: 1, userCallSign: "K7DEF", receivingStation: "W1AW",
                           checkins: 9, trafficMessages: 1, pdfPath: "/elsewhere.pdf")
-        session.chooseDataFolder(url: elsewhere)
+        session.useDatabase(at: elsewhere)
         #expect(session.replaceableReport == nil)
         await session.closeNet(additionalTraffic: 1)
         #expect(session.reportRows().map(\.messageNumber) == [1, 2])
@@ -609,6 +626,160 @@ final class NetSessionTests {
         await submit.value
         #expect(session.checkIns.isEmpty)
         #expect(session.log.isEmpty)
+    }
+
+    // MARK: Choosing a database
+
+    @Test func nothingIsOpenedUntilADatabaseIsChosen() throws {
+        let other = try makeFolder("other", with: "K7DEF")
+        let session = launched()
+        #expect(session.needsDatabaseChoice)
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("users.sqlite").path))
+        #expect(session.operatorCount == 0)
+
+        #expect(session.pickDatabase(at: other) { _ in false })      // has databases: nothing to ask
+        #expect(!session.needsDatabaseChoice)
+        #expect(session.operatorRows().map(\.callSign) == ["K7DEF"])
+        #expect(session.outputDirectory.path == other.path)
+    }
+
+    @Test func theLastDatabaseIsOfferedNextTimeAndEarlierOnesToo() throws {
+        let first = try makeFolder("first", with: "K7ABC"), second = try makeFolder("second", with: "K7DEF")
+        let session = launched()
+        session.pickDatabase(at: first)
+        session.pickDatabase(at: second)
+
+        let next = launched()
+        #expect(next.needsDatabaseChoice)
+        #expect(next.outputDirectory.path == second.path)
+        #expect(next.recentFolders.map(\.lastPathComponent).prefix(2) == ["second", "first"])
+    }
+
+    /// A wrong folder must not quietly become a new, empty database.
+    @Test func aFolderWithoutADatabaseIsAskedAbout() throws {
+        let wrong = folder.appendingPathComponent("holiday photos", isDirectory: true)
+        try FileManager.default.createDirectory(at: wrong, withIntermediateDirectories: true)
+        let session = signedOut()
+        var asked: [NetSession.DatabaseOffer] = []
+        #expect(!session.pickDatabase(at: wrong) { asked.append($0); return false })
+        #expect(asked == [.startEmpty(wrong)])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: wrong.path).isEmpty)
+        #expect(session.outputDirectory.path == folder.path)
+
+        #expect(session.pickDatabase(at: wrong) { _ in true })
+        #expect(session.outputDirectory.path == wrong.path)
+        #expect(session.needsDatabaseSetup)
+    }
+
+    @Test func anUnpluggedDriveIsReportedAndNothingIsCreated() {
+        let session = launched()
+        let gone = folder.appendingPathComponent("unplugged", isDirectory: true)
+        #expect(!session.pickDatabase(at: gone) { _ in true })
+        #expect(session.errorMessage?.contains("isn't there") == true)
+        #expect(session.needsDatabaseChoice)
+        #expect(!FileManager.default.fileExists(atPath: gone.path))
+    }
+
+    @Test func aDatabaseThatWontOpenLeavesTheCurrentOneInUse() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker"))
+        let bad = folder.appendingPathComponent("bad", isDirectory: true)
+        try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: true)
+        try Data("not a database at all, just some text".utf8).write(to: bad.appendingPathComponent("users.sqlite"))
+        #expect(!session.pickDatabase(at: bad))
+        #expect(session.errorMessage != nil)
+        #expect(session.outputDirectory.path == folder.path)
+        #expect(session.operatorRows().map(\.callSign) == ["K7ABC"])
+    }
+
+    /// The point of it: what Back Up… saved to a drive can be used from there.
+    @Test func backupCopiesCanBeUsedWhereTheyAre() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", notes: "Liaison"))
+        let drive = folder.appendingPathComponent("drive", isDirectory: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        let backup = drive.appendingPathComponent("netreport-users-20261228_200000.sqlite")
+        try session.userDatabase.backup(to: backup)
+        let before = try Data(contentsOf: backup)
+
+        var asked: NetSession.DatabaseOffer?
+        #expect(session.pickDatabase(at: drive) { asked = $0; return true })
+        guard case .useBackups(let backups, _) = asked else { Issue.record("not offered"); return }
+        #expect(backups.operators?.lastPathComponent == backup.lastPathComponent)
+        #expect(backups.reports == nil)
+        #expect(session.operatorRows().first?.notes == "Liaison")
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
+        #expect(try Data(contentsOf: backup) == before)              // the backup itself is not used up
+    }
+
+    // MARK: Editing the directory outside a net
+
+    @Test func editingACellSavesJustThatCell() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Portland", state: "OR"))
+        session.holdOperatorEdit("Mobile on Sun", in: .notes, of: "K7ABC")
+        session.holdOperatorEdit("Mobile on Sundays", in: .notes, of: "K7ABC")
+        #expect(stored("K7ABC", in: session)?.notes == "")            // still being typed
+        // Something else changes the same operator meanwhile.
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Salem", state: "OR"))
+        session.commitOperatorEdit()
+        let saved = try #require(stored("K7ABC", in: session))
+        #expect(saved.notes == "Mobile on Sundays")
+        #expect(saved.city == "Salem")
+
+        // Moving to another cell saves the one before it.
+        session.holdOperatorEdit("Anne", in: .firstName, of: "K7ABC")
+        session.holdOperatorEdit("", in: .state, of: "K7ABC")
+        #expect(stored("K7ABC", in: session)?.name == "Anne Baker")
+        session.commitOperatorEdit()
+        #expect(stored("K7ABC", in: session)?.state == "")
+        #expect(session.checkIns.isEmpty)
+    }
+
+    @Test func aHeldEditGoesToTheDatabaseItWasTypedIn() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
+        session.holdOperatorEdit("Typed here", in: .notes, of: "K7DEF")
+        session.pickDatabase(at: try makeFolder("other", with: "K7DEF"))
+        session.commitOperatorEdit()
+        #expect(stored("K7DEF", in: session)?.notes == "")
+        session.pickDatabase(at: folder)
+        #expect(stored("K7DEF", in: session)?.notes == "Typed here")
+    }
+
+    @Test func operatorsCanBeAddedWithoutANet() async throws {
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", nickname: "Annie", city: "Portland"))
+        let rows = session.additions.rows
+        session.additions.typeCallSign("K7DEF", of: rows[0].id)        // from QRZ
+        session.additions.typeCallSign("k7abc", of: rows[1].id)        // already known: a note is added
+        session.additions.type("Heard on 2m", in: .notes, of: rows[1].id)
+        session.additions.typeCallSign("K7ZZZ", of: rows[2].id)        // unknown, but asked for by name
+        #expect(await session.saveAdditions() == nil)
+
+        #expect(stored("K7DEF", in: session)?.name == "Dee Fox")
+        #expect(stored("K7ABC", in: session)?.nickname == "Annie")
+        #expect(stored("K7ABC", in: session)?.notes == "Heard on 2m")
+        #expect(stored("K7ZZZ", in: session) != nil)
+        #expect(session.additions.entered.isEmpty)
+        #expect(!session.netStarted && session.checkIns.isEmpty)
+        #expect(session.log.allSatisfy { !$0.contains("BREAK") })
+    }
+
+    @Test func addingNeedsACallSign() async {
+        let session = signedOut()
+        session.additions.type("Bob", in: .firstName, of: session.additions.rows[0].id)
+        #expect(await session.saveAdditions()?.contains("Row 1") == true)
+        #expect(session.operatorCount == 0)
+    }
+
+    @Test func refreshingAnOperatorKeepsNicknameAndNotes() async throws {
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "", nickname: "Annie", notes: "Liaison"))
+        #expect(await session.refreshOperator("K7ABC") == nil)
+        let saved = try #require(stored("K7ABC", in: session))
+        #expect([saved.name, saved.nickname, saved.notes, saved.city] == ["Ann Baker", "Annie", "Liaison", "Portland"])
+        #expect(await session.refreshOperator("K7ZZZ") != nil)
     }
 
     // MARK: Databases

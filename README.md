@@ -53,9 +53,18 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
 - **Force a QRZ refresh** — when a locally-cached record is missing details, the
   cloud button at the end of its row forces a fresh QRZ lookup and fills the gaps.
   Your **nickname and notes are never overwritten**.
-- **Database manager** — **Edit ▸ Edit Databases…** (⇧⌘D) opens a window to browse
-  and edit the operator directory, review the report log, and back up or erase
-  either database. The Edit menu also has **Report Database** and **Operator
+- **Choice of database** — the app opens on the current database, with where it
+  is, what is in it, and when it last changed. Press Return to use it, or pick one
+  used before or in another location, such as a copy on a backup drive. Nothing is
+  opened until you choose, and a folder without a database is asked about rather
+  than quietly given an empty one.
+- **Edit the directory any time** — **Edit ▸ Edit Databases…** (⇧⌘D) shows every
+  operator in a spreadsheet you can search and type straight into, with no net
+  running. **Add Operators…** (⇧⌘K) takes call signs in the same autofilling grid as
+  check-ins, but saves them to the directory only: for people you hear on a net
+  someone else is running, or to add a note to someone you know.
+- **Database manager** — the same window reviews the report log, and backs up or
+  erases either database. The Edit menu also has **Report Database** and **Operator
   Directory** submenus with *Edit / Back Up / Erase* for each.
 - **Local operator directory** — every station you submit is remembered in its
   own `users.sqlite` database. Later check-ins are filled in from that local
@@ -130,11 +139,23 @@ a new computer even when the shared folder is already populated.
 
 ### Sharing the database across computers
 
-Choose **File ▸ Choose Data Folder…** and pick a folder that syncs or is
-network-mounted. The app keeps the database as a single rollback-journaled file
+Choose **Choose Another Location…** when the app opens, or **File ▸ Choose
+Database…** later, and pick a folder that syncs or is network-mounted. The app keeps the database as a single rollback-journaled file
 (not WAL) specifically so it stays a clean single file safe to sync. This suits a
 weekly net with one operator writing at a time; it is not designed for two
 computers writing simultaneously.
+
+### Using a copy on a backup drive
+
+Pick the folder on the drive in the same way. What is in it decides what happens:
+
+- **A copy of the whole data folder** is used as it is.
+- **Files made with Back Up…** are left untouched. The app offers to set up a
+  database beside them from the newest of each kind.
+
+Changes and report PDFs are then saved on that drive, not in your usual folder, and
+the two are not merged. The app opens with the last one used as *Current*, so check
+which that is before the next net.
 
 ## Project layout
 
@@ -147,6 +168,7 @@ Net Report/
 │  │  ├─ QRZClient.swift        QRZ XML API client (actor)
 │  │  ├─ QRZResponseParser.swift  XMLParser-based response reader
 │  │  ├─ SQLiteStore.swift      Shared SQLite plumbing (open, backup, helpers)
+│  │  ├─ DataFolder.swift       What a folder holds, before it is opened
 │  │  ├─ NetDatabase.swift      Report log: numbering, CSV import, erase
 │  │  ├─ UserDatabase.swift     Local operator directory (separate database)
 │  │  ├─ NTSForm.swift          NTS field computation + report orchestration
@@ -156,6 +178,8 @@ Net Report/
 │     ├─ FontSettings.swift     Per-box UI font sizes (persisted)
 │     ├─ KeychainStore.swift    QRZ credentials in the macOS Keychain
 │     ├─ NetSession.swift       @Observable workflow model
+│     ├─ DatabaseChoiceView.swift  The opening page
+│     ├─ OperatorDirectoryView.swift  Editable directory, and Add Operators
 │     ├─ CheckInBatch.swift     The spreadsheet's rows and their autofill
 │     ├─ CheckInSheetView.swift  Spreadsheet, Break summary, and Edit windows
 │     ├─ ContentView.swift      Operator bar, check-in table, report panel, log
@@ -291,7 +315,8 @@ A QRZ XML subscription is required for full address data.
 ## Usage
 
 On a brand-new install you'll see the [setup wizard](#first-run-setup) first.
-After that:
+
+Each time it opens, choose the database to use (Return for the current one). Then:
 
 1. Enter your call sign and **Start Net** — you are looked up and added as the
    first check-in.

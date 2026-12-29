@@ -1050,6 +1050,73 @@ struct UnknownStationTests {
     }
 }
 
+@Suite("Data folders")
+struct DataFolderTests {
+    private func save(_ name: String, in folder: URL, users count: Int, age: TimeInterval = 0) throws {
+        let url = folder.appendingPathComponent(name)
+        do {
+            let db = try UserDatabase(path: url.path)
+            for n in 0..<count { try db.save(UserEntry(callSign: "K7A\(n)", name: "Operator \(n)")) }
+        }
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: url.path)
+    }
+
+    @Test func describesWhatIsThereWithoutChangingIt() throws {
+        let folder = tempDir()
+        #expect(DataFolder.inspect(folder) == .empty)
+        #expect(DataFolder.inspect(folder.appendingPathComponent("gone")) == .unavailable)
+        try save("users.sqlite", in: folder, users: 3)
+        guard case .databases(let summary) = DataFolder.inspect(folder) else { Issue.record("no databases"); return }
+        #expect(summary.operators == 3)
+        #expect(summary.reports == 0)
+        #expect(summary.lastChanged != nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["users.sqlite"])
+    }
+
+    @Test func aFolderThatCannotBeWrittenToIsReadOnly() throws {
+        let folder = tempDir()
+        try save("users.sqlite", in: folder, users: 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        #expect(DataFolder.inspect(folder) == .readOnly)
+    }
+
+    /// Backups are found by what is in them, and the newest is used.
+    @Test func newestBackupsAreFoundAndCopied() throws {
+        let folder = tempDir()
+        try save("netreport-users-old.sqlite", in: folder, users: 1, age: 5_000)
+        try save("renamed by hand.sqlite", in: folder, users: 4, age: 10)
+        try Data("not a database".utf8).write(to: folder.appendingPathComponent("junk.sqlite"))
+        guard case .backups(let backups) = DataFolder.inspect(folder) else { Issue.record("no backups"); return }
+        #expect(backups.operators?.lastPathComponent == "renamed by hand.sqlite")
+        #expect(backups.reports == nil)
+
+        try DataFolder.makeDatabases(from: backups, in: folder)
+        guard case .databases(let summary) = DataFolder.inspect(folder) else { Issue.record("not made"); return }
+        #expect(summary.operators == 4)
+        #expect(throws: DatabaseError.self) { try DataFolder.makeDatabases(from: backups, in: folder) }  // never over one
+    }
+
+    @Test func aBadBackupLeavesNothingBehind() throws {
+        let folder = tempDir()
+        let bad = folder.appendingPathComponent("bad.sqlite")
+        try Data("not a database".utf8).write(to: bad)
+        #expect(throws: DatabaseError.self) {
+            try DataFolder.makeDatabases(from: .init(operators: bad, reports: nil), in: folder)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["bad.sqlite"])
+    }
+
+    @Test func backingUpOntoTheOpenDatabaseIsRefused() throws {
+        let url = tempDir().appendingPathComponent("users.sqlite")
+        let db = try UserDatabase(path: url.path)
+        try db.save(UserEntry(callSign: "K7ABC", name: "Ann Baker"))
+        #expect(throws: DatabaseError.self) { try db.backup(to: url) }
+        #expect(db.count() == 1)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+}
+
 @Suite("Report files")
 struct ReportFileTests {
     /// Report names are predictable and the folder may be shared, so a symlink

@@ -33,6 +33,7 @@ final class FontSettings {
         case checkInEntry
         case checkInSheet
         case breakSummary
+        case operatorDirectory
         case checkInTable
         case reportPanel
         case activityLog
@@ -45,6 +46,7 @@ final class FontSettings {
             case .checkInEntry: return "Add Check-in"
             case .checkInSheet: return "Check-in spreadsheet"
             case .breakSummary: return "Break summary"
+            case .operatorDirectory: return "Operator directory"
             case .checkInTable: return "Check-ins table"
             case .reportPanel:  return "NTS Report panel"
             case .activityLog:  return "Activity log"
@@ -57,6 +59,7 @@ final class FontSettings {
             case .checkInEntry: return 13
             case .checkInSheet: return 13
             case .breakSummary: return 16      // read aloud from, so larger
+            case .operatorDirectory: return 13
             case .checkInTable: return 13
             case .reportPanel:  return 12
             case .activityLog:  return 11

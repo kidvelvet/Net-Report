@@ -100,6 +100,9 @@ public class SQLiteStore {
     /// Write a consistent copy of the database to `destination` using SQLite's
     /// online backup API (safe while the database is open).
     public func backup(to destination: URL) throws {
+        guard destination.standardizedFileURL.path != fileURL?.standardizedFileURL.path else {
+            throw DatabaseError.open("That is the database in use. Save the backup under another name.")
+        }
         try? FileManager.default.removeItem(at: destination)
         var dest: OpaquePointer?
         guard sqlite3_open_v2(destination.path, &dest,
