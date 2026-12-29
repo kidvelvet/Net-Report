@@ -1193,6 +1193,58 @@ final class NetSessionTests {
         #expect(stored("K7ABC", in: session)?.county == "Deschutes" && stored("K7ABC", in: session)?.city == "Salem")
     }
 
+    /// Whatever QRZ has nothing for is left exactly as it was: typed, cleared,
+    /// or copied from the directory.
+    @Test func askingQRZAgainLeavesTheRestAlone() async throws {
+        FakeQRZ.reset(["K7CLB": .init(city: "Salem", state: "OR")])         // no name
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7CLB", name: "Ann Baker", firstName: "Ann", lastName: "Baker", county: "Marion"))
+        let grid = session.additions, id = grid.rows[0].id
+        grid.typeCallSign("K7CLB", of: id)
+        grid.type("", in: .firstName, of: id)
+        grid.type("Salem Radio Club", in: .lastName, of: id)
+        grid.refreshFromQRZ(id)
+        await grid.pendingLookups()
+        #expect([grid.rows[0].firstName, grid.rows[0].lastName, grid.rows[0].city, grid.rows[0].county]
+                == ["", "Salem Radio Club", "Salem", "Marion"])
+        session.writeAdditions()
+        #expect(stored("K7CLB", in: session)?.name == "Salem Radio Club")
+    }
+
+    @Test func aTypedNameIsNotJoinedToOneAddedLater() async throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "", city: "Bend"))
+        let grid = session.additions, id = grid.rows[0].id
+        grid.type("Bob", in: .firstName, of: id)
+        grid.typeCallSign("K7ABC", of: id)
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Ann", lastName: "Baker", city: "Salem"))
+        grid.refillFromDirectory()
+        #expect([grid.rows[0].firstName, grid.rows[0].lastName, grid.rows[0].city] == ["Bob", "", "Salem"])
+    }
+
+    /// The person it was about has changed, so none of the old details may stay.
+    @Test func correctingALoggedCallSignTakesTheNewStationsDetails() async {
+        let nell = HamRecord(callSign: "K7NEW", name: "Nell West", firstName: "Nell", lastName: "West",
+                             street: "", city: "Bend", county: "Unknown", state: "OR")
+        let checkIn = CheckIn(callSign: "K7OLD", firstName: "Olive", lastName: "Dale", city: "Salem", county: "Marion")
+        let batch = CheckInBatch(directory: { _ in nil }, qrz: { _ in .found(nell) },
+                                 editing: (checkIn.id, .init(editing: checkIn, isReceivingStation: false)))
+        batch.typeCallSign("K7NEW", of: batch.rows[0].id)
+        #expect(batch.rows[0].firstName == "Olive")             // it may only be a typing mistake
+        await batch.finishLookups()
+        #expect([batch.rows[0].firstName, batch.rows[0].city, batch.rows[0].county] == ["Nell", "Bend", ""])
+    }
+
+    /// Text a cell couldn't save, taken out again in the editor, stays out.
+    @Test func undoingUnsavedTextInTheEditor() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox", city: "Salem"))
+        let opened = try #require(session.operatorToEdit("K7DEF"))
+        session.holdOperatorEdit("Bend", in: .init(call: "K7DEF", field: .city))
+        session.saveOperator(opened)
+        #expect(session.commitOperatorEdits() == nil && stored("K7DEF", in: session)?.city == "Salem")
+    }
+
     /// Put away and shown again: only what came from the directory follows it.
     @Test func aRowFromQRZFollowsTheDirectoryForTheRest() async throws {
         FakeQRZ.reset(["K7ABC": .init(first: "Ann", last: "Baker", city: "Salem", state: "OR")])

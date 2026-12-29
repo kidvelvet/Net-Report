@@ -103,8 +103,9 @@ final class CheckInBatch {
 
         /// Cells typed by hand, which a lookup must leave alone.
         private var typed: Set<Field> = []
-        /// What the last lookup filled in, by column.
+        /// What lookups filled in, by column, and for which call sign.
         private var filled: [Field: String] = [:]
+        private var filledFor = ""
         /// Which of those came from QRZ, as opposed to the directory.
         private var fromQRZ: Set<Field> = []
         /// A logged check-in keeps its details until something better turns up:
@@ -190,37 +191,32 @@ final class CheckInBatch {
             street = entry.street.meaningful ?? ""
         }
 
-        /// The same with QRZ's answer. What QRZ doesn't have stays as it is in
-        /// the directory, so that the row shows what will be saved.
-        fileprivate mutating func fill(from record: HamRecord, over known: UserEntry?) {
-            takeOutFilled()
+        /// Lay QRZ's answer over the row. What QRZ doesn't have stays as it is, and
+        /// so does what was typed, unless the operator asked for the answer.
+        fileprivate mutating func fill(from record: HamRecord, replacingTyped: Bool) {
+            if filledFor != normalizedCall { takeOutFilled() }      // about somebody else
             keepsDetails = false
-            // What is left was typed. Only QRZ was asked to replace that.
-            let answer = UserEntry(record: record), values = CheckInBatch.values(of: answer)
-            if let known {
-                put(CheckInBatch.values(of: known).filter { self[keyPath: $0.key.keyPath].isEmpty })
-                street = known.street.meaningful ?? ""
+            let answer = UserEntry(record: record)
+            for (field, value) in CheckInBatch.values(of: answer) where replacingTyped || !typed.contains(field) {
+                typed.remove(field)
+                put([field: value])
+                fromQRZ.insert(field)
             }
-            put(values)
-            fromQRZ = Set(values.keys)
             if let newStreet = answer.street.meaningful { (street, hasQRZStreet) = (newStreet, true) }
         }
 
         /// Bring what was only copied from the directory up to date with it.
         fileprivate mutating func refill(from known: UserEntry) {
+            func isCopied(_ field: Field) -> Bool {
+                !typed.contains(field) && !fromQRZ.contains(field) && self[keyPath: field.keyPath] == filled[field] ?? ""
+            }
             let values = CheckInBatch.values(of: known)
-            for field in Field.allCases where !typed.contains(field) && !fromQRZ.contains(field)
-                && self[keyPath: field.keyPath] == filled[field] ?? "" {
+            let hasOwnName = !isCopied(.firstName) || !isCopied(.lastName)
+            for field in Field.allCases where isCopied(field) && !(hasOwnName && [.firstName, .lastName].contains(field)) {
                 self[keyPath: field.keyPath] = values[field] ?? ""
                 filled[field] = values[field]
             }
             if !hasQRZStreet { street = known.street.meaningful ?? "" }
-        }
-
-        /// Let a lookup the operator asked for replace even a typed name and
-        /// place. Nickname and notes are never QRZ's to change.
-        fileprivate mutating func releaseRecordFields() {
-            typed = typed.filter { !$0.isFromRecord }
         }
 
         private mutating func put(_ values: [Field: String]) {
@@ -228,6 +224,7 @@ final class CheckInBatch {
                 self[keyPath: field.keyPath] = value
                 filled[field] = value
             }
+            filledFor = normalizedCall
         }
 
         private mutating func takeOutFilled() {
@@ -374,10 +371,9 @@ final class CheckInBatch {
     func refreshFromQRZ(_ id: Row.ID) {
         guard let i = index(id), !rows[i].normalizedCall.isEmpty else { return }
         let call = rows[i].normalizedCall
-        rows[i].releaseRecordFields()
         found[call] = nil
         lookups.removeValue(forKey: id)?.cancel()
-        lookups[id] = Task { await askQRZ(about: call, for: id) }
+        lookups[id] = Task { await askQRZ(about: call, for: id, replacingTyped: true) }
     }
 
     /// Bring what was filled in from the directory up to date, for a grid that
@@ -416,7 +412,7 @@ final class CheckInBatch {
         return true
     }
 
-    private func askQRZ(about call: String, for id: Row.ID) async {
+    private func askQRZ(about call: String, for id: Row.ID, replacingTyped: Bool = false) async {
         guard let i = index(id), rows[i].normalizedCall == call else { return }
         rows[i].lookup = .searching
         let answer: QRZAnswer
@@ -427,7 +423,7 @@ final class CheckInBatch {
         guard let i = index(id), rows[i].normalizedCall == call, !Task.isCancelled else { return }
         switch answer {
         case .found(let record):
-            rows[i].fill(from: record, over: directory(call))
+            rows[i].fill(from: record, replacingTyped: replacingTyped)
             rows[i].lookup = .qrz
         case .miss(let why):
             rows[i].lookup = .notFound(why)

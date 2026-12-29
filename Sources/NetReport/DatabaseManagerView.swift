@@ -70,8 +70,13 @@ struct DatabaseManagerView: View {
         .onChange(of: session.databaseRevision) { _, _ in reload() }
         .sheet(item: $editingOperator) { draft in
             OperatorEditorView(draft: draft) { draft in
-                session.saveOperator(draft)
+                guard session.saveOperator(draft) else {
+                    // Said in the editor, which stays open with what was typed.
+                    defer { session.errorMessage = nil }
+                    return session.errorMessage
+                }
                 editingOperator = nil
+                return nil
             } onCancel: {
                 editingOperator = nil
             }
@@ -229,8 +234,10 @@ struct DatabaseManagerView: View {
 private struct OperatorEditorView: View {
     @Environment(NetSession.self) private var session
     @State var draft: NetSession.OperatorDraft
-    let onSave: (NetSession.OperatorDraft) -> Void
+    /// Returns what went wrong, if it couldn't be saved.
+    let onSave: (NetSession.OperatorDraft) -> String?
     let onCancel: () -> Void
+    @State private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -281,11 +288,16 @@ private struct OperatorEditorView: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack {
                 Button("Cancel") { onCancel() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Save") {
-                    onSave(draft)
+                    problem = onSave(draft)
                 }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
