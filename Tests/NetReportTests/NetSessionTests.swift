@@ -1066,6 +1066,10 @@ final class NetSessionTests {
         let city = NetSession.DirectoryCell(call: "K7DEF", field: .city)
         session.holdOperatorEdit("Bend", in: city)
         #expect(session.commitOperatorEdits()?.contains("K7DEF") == true)
+        // Failing in the editor as well leaves all of that as it is.
+        let entry = UserEntry(callSign: "K7DEF", name: "Dee Fox")
+        #expect(!session.saveOperator(NetSession.OperatorDraft(original: entry, entry: entry)))
+        session.errorMessage = nil
         #expect(session.operatorEditProblem?.contains("city") == true)
         #expect(session.heldText(in: city) == "Bend")
         #expect(!session.backupDatabase(.operators))            // it would be missing from it
@@ -1220,6 +1224,30 @@ final class NetSessionTests {
         session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Ann", lastName: "Baker", city: "Salem"))
         grid.refillFromDirectory()
         #expect([grid.rows[0].firstName, grid.rows[0].lastName, grid.rows[0].city] == ["Bob", "", "Salem"])
+        session.writeAdditions()
+        #expect(stored("K7ABC", in: session)?.name == "Bob")            // as shown
+    }
+
+    /// The spinner may turn for a while, with the net going on.
+    @Test func typingWhileTheSpinnerTurnsWins() async throws {
+        FakeQRZ.reset(["K7ABC": .init(first: "Carl", last: "Jones", city: "Salem", county: "Marion", state: "WA")])
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Ann", lastName: "Baker", state: "OR"))
+        let grid = session.additions, id = grid.rows[0].id
+        grid.typeCallSign("K7ABC", of: id)
+        grid.type("Linn", in: .county, of: id)                  // before asking, so to be replaced
+        FakeQRZ.holdLookups()
+        grid.refreshFromQRZ(id)
+        try await until { FakeQRZ.waitingCount == 1 }
+        grid.type("Bend", in: .city, of: id)
+        grid.type("Annie", in: .firstName, of: id)
+        // Meanwhile the directory gains something QRZ knows nothing about.
+        session.holdOperatorEdit("Liaison", in: .init(call: "K7ABC", field: .notes))
+        FakeQRZ.releaseLookups()
+        await grid.pendingLookups()
+        let row = grid.rows[0]
+        #expect([row.firstName, row.lastName, row.city, row.county, row.state, row.notes]
+                == ["Annie", "Baker", "Bend", "Marion", "WA", "Liaison"])
     }
 
     /// The person it was about has changed, so none of the old details may stay.

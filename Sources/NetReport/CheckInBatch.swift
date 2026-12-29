@@ -61,6 +61,8 @@ final class CheckInBatch {
         /// Looked up by call sign, as opposed to the operator's own nickname
         /// for them and notes about them.
         var isFromRecord: Bool { self != .nickname && self != .notes }
+        /// Half of a name, which is only ever changed as a whole.
+        var isName: Bool { self == .firstName || self == .lastName }
     }
 
     /// Where a row's details stand.
@@ -129,20 +131,22 @@ final class CheckInBatch {
             call.trimmingCharacters(in: .whitespaces).uppercased()
         }
 
+        /// True for what was typed here or came from QRZ, as opposed to only having
+        /// been copied from the directory. Text that no lookup put there was typed,
+        /// even if a change of call sign has since let lookups replace it.
+        private func isOwn(_ field: Field) -> Bool {
+            typed.contains(field) || fromQRZ.contains(field) || self[keyPath: field.keyPath] != filled[field] ?? ""
+        }
+        private var hasOwnName: Bool { isOwn(.firstName) || isOwn(.lastName) }
+
         /// A directory entry with what this row has to add to it: the cells typed
         /// by hand, and what QRZ said if it was asked. The rest was only copied
         /// from the directory, which may have something newer by now.
         func updating(_ known: UserEntry) -> UserEntry {
             var entry = known
             (entry.firstName, entry.lastName) = known.splitName
-            for field in Field.allCases {
-                let value = self[keyPath: field.keyPath]
-                // Text no lookup put there was typed, even if a change of call
-                // sign has since let lookups replace it.
-                let isTyped = typed.contains(field) || !value.isEmpty && value != filled[field]
-                if isTyped || fromQRZ.contains(field) {
-                    entry[keyPath: field.entryKeyPath] = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
+            for field in Field.allCases where isOwn(field) || field.isName && hasOwnName {
+                entry[keyPath: field.entryKeyPath] = self[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
             }
             if (entry.firstName, entry.lastName) != known.splitName {
                 entry.name = .fullName(entry.firstName, entry.lastName)
@@ -191,13 +195,26 @@ final class CheckInBatch {
             street = entry.street.meaningful ?? ""
         }
 
+        /// What the cells QRZ answers for hold, to tell whether they change while
+        /// it is being asked.
+        fileprivate var recordCells: [Field: String] {
+            Dictionary(uniqueKeysWithValues: Field.allCases.filter(\.isFromRecord).map { ($0, self[keyPath: $0.keyPath]) })
+        }
+
         /// Lay QRZ's answer over the row. What QRZ doesn't have stays as it is, and
-        /// so does what was typed, unless the operator asked for the answer.
-        fileprivate mutating func fill(from record: HamRecord, replacingTyped: Bool) {
+        /// so does what was typed; but when the operator asked for the answer, only
+        /// what was typed since, going by what the cells held then.
+        fileprivate mutating func fill(from record: HamRecord, over known: UserEntry?, asked cells: [Field: String]?) {
             if filledFor != normalizedCall { takeOutFilled() }      // about somebody else
             keepsDetails = false
+            if let known { refill(from: known) }
+            let row = self
+            func isKept(_ field: Field) -> Bool {
+                row.typed.contains(field) && (cells == nil || cells?[field] != row[keyPath: field.keyPath])
+            }
+            let keepsName = cells != nil && (isKept(.firstName) || isKept(.lastName))
             let answer = UserEntry(record: record)
-            for (field, value) in CheckInBatch.values(of: answer) where replacingTyped || !typed.contains(field) {
+            for (field, value) in CheckInBatch.values(of: answer) where !isKept(field) && !(field.isName && keepsName) {
                 typed.remove(field)
                 put([field: value])
                 fromQRZ.insert(field)
@@ -207,12 +224,8 @@ final class CheckInBatch {
 
         /// Bring what was only copied from the directory up to date with it.
         fileprivate mutating func refill(from known: UserEntry) {
-            func isCopied(_ field: Field) -> Bool {
-                !typed.contains(field) && !fromQRZ.contains(field) && self[keyPath: field.keyPath] == filled[field] ?? ""
-            }
-            let values = CheckInBatch.values(of: known)
-            let hasOwnName = !isCopied(.firstName) || !isCopied(.lastName)
-            for field in Field.allCases where isCopied(field) && !(hasOwnName && [.firstName, .lastName].contains(field)) {
+            let values = CheckInBatch.values(of: known), keepsName = hasOwnName
+            for field in Field.allCases where !isOwn(field) && !(field.isName && keepsName) {
                 self[keyPath: field.keyPath] = values[field] ?? ""
                 filled[field] = values[field]
             }
@@ -373,7 +386,8 @@ final class CheckInBatch {
         let call = rows[i].normalizedCall
         found[call] = nil
         lookups.removeValue(forKey: id)?.cancel()
-        lookups[id] = Task { await askQRZ(about: call, for: id, replacingTyped: true) }
+        let cells = rows[i].recordCells
+        lookups[id] = Task { await askQRZ(about: call, for: id, asked: cells) }
     }
 
     /// Bring what was filled in from the directory up to date, for a grid that
@@ -412,7 +426,8 @@ final class CheckInBatch {
         return true
     }
 
-    private func askQRZ(about call: String, for id: Row.ID, replacingTyped: Bool = false) async {
+    /// `asked` is what the cells held when the operator asked for this, if they did.
+    private func askQRZ(about call: String, for id: Row.ID, asked cells: [Field: String]? = nil) async {
         guard let i = index(id), rows[i].normalizedCall == call else { return }
         rows[i].lookup = .searching
         let answer: QRZAnswer
@@ -423,7 +438,7 @@ final class CheckInBatch {
         guard let i = index(id), rows[i].normalizedCall == call, !Task.isCancelled else { return }
         switch answer {
         case .found(let record):
-            rows[i].fill(from: record, replacingTyped: replacingTyped)
+            rows[i].fill(from: record, over: directory(call), asked: cells)
             rows[i].lookup = .qrz
         case .miss(let why):
             rows[i].lookup = .notFound(why)

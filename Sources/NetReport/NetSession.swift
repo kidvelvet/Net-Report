@@ -1206,9 +1206,6 @@ final class NetSession {
     /// have been changed somewhere else since it was opened.
     @discardableResult
     func saveOperator(_ draft: OperatorDraft) -> Bool {
-        // Text that a cell couldn't save is in the draft, or was taken out of it.
-        let held = operatorEdits.filter { $0.key.call == draft.id }
-        dropOperatorEdits(for: draft.id)
         let (old, new) = (draft.original, draft.entry)
         var entry = userDatabase.find(callSign: new.callSign) ?? new
         if (new.firstName, new.lastName) != (old.firstName, old.lastName) {
@@ -1218,9 +1215,9 @@ final class NetSession {
         for part in [\UserEntry.nickname, \.street, \.city, \.county, \.state, \.notes] where new[keyPath: part] != old[keyPath: part] {
             entry[keyPath: part] = new[keyPath: part]
         }
-        let isSaved = saveOperator(entry)
-        if !isSaved { operatorEdits.merge(held) { $1 } }
-        return isSaved
+        // That forgets any text a cell couldn't save, too: it was in the draft,
+        // or was taken out of it.
+        return saveOperator(entry)
     }
 
     /// Save a whole directory entry.
