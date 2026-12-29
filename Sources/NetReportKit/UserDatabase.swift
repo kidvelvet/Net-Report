@@ -95,6 +95,21 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
         return merged
     }
 
+    /// This entry with every field that merely repeats `other` blanked. When a
+    /// call sign is changed after a form was filled in, whatever still matches
+    /// the first operator's details is theirs, not the new operator's.
+    public func removingValues(copiedFrom other: UserEntry) -> UserEntry {
+        func keep(_ mine: String, _ theirs: String) -> String { mine == theirs ? "" : mine }
+        var own = self
+        own.name = keep(name, other.name)
+        own.nickname = keep(nickname, other.nickname)
+        own.city = keep(city, other.city)
+        own.county = keep(county, other.county)
+        own.state = keep(state, other.state)
+        own.persistentNotes = keep(persistentNotes, other.persistentNotes)
+        return own
+    }
+
     /// The directory entry as a station record, for the report/NTS code paths.
     public var record: HamRecord {
         HamRecord(

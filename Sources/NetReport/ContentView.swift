@@ -189,10 +189,10 @@ private struct CheckInEditorView: View {
     @State private var hasAnnouncement = false
     /// Extra operators checking in from this same station.
     @State private var additional: [NetSession.AdditionalStation] = []
-    /// The call sign the form's details were last filled in for. When the
-    /// field no longer matches it, Save resolves the call sign itself rather
-    /// than storing whatever blanks the form holds.
-    @State private var lookedUpCall: String?
+    /// The entry the form's details were last filled in from. When its call
+    /// sign is no longer the one in the field, those details belong to someone
+    /// else, and Save resolves the call sign itself.
+    @State private var filledFrom: UserEntry?
     /// True while a save is running. Saving can wait on QRZ, and a second
     /// click (or Break) in that time would log the same station twice.
     @State private var isSaving = false
@@ -226,6 +226,7 @@ private struct CheckInEditorView: View {
                             .frame(width: 130)
                             .focused($focus, equals: .primary)
                             .onSubmit { lookUp() }
+                            .onChange(of: normalizedCall) { dropStaleDetails() }
                         Button("Look Up") { lookUp() }
                             .disabled(session.isBusy || !canSave)
                         Button {
@@ -407,7 +408,10 @@ private struct CheckInEditorView: View {
         persistentNotes = existing.persistentNotes
         temporaryNotes = existing.temporaryNotes
         hasAnnouncement = existing.hasAnnouncement
-        lookedUpCall = existing.callSign
+        filledFrom = UserEntry(
+            callSign: existing.callSign, name: existing.name, nickname: existing.nickname,
+            city: existing.city, county: existing.county, state: existing.state,
+            persistentNotes: existing.persistentNotes)
         // Reflect whether this operator is already the NTS receiving station.
         isReceivingStation = !existing.callSign.isEmpty
             && existing.callSign.caseInsensitiveCompare(session.receivingStation) == .orderedSame
@@ -424,7 +428,7 @@ private struct CheckInEditorView: View {
         persistentNotes = ""
         temporaryNotes = ""
         status = nil
-        lookedUpCall = nil
+        filledFrom = nil
         isReceivingStation = false
         hasAnnouncement = false
         // Focus first: a line's text field must not still be first responder
@@ -444,20 +448,44 @@ private struct CheckInEditorView: View {
             guard normalizedCall == call else { return }   // retyped meanwhile
             status = resolved.source
             if case .notFound = resolved.source { return }
-
-            let entry = resolved.entry
-            lookedUpCall = call
-            name = entry.name
-            city = entry.city
-            county = entry.county
-            state = entry.state
-            // Fill only what's still blank; never clobber the operator's own text.
-            if nickname.isEmpty { nickname = entry.nickname }
-            if persistentNotes.isEmpty { persistentNotes = entry.persistentNotes }
+            fill(from: resolved.entry)
         }
     }
 
-    /// Resolve the call sign and fill in the details.
+    /// Fill the form from what a lookup found, leaving alone a nickname or notes
+    /// the operator typed. Temporary notes are never pre-filled — they're per-net.
+    private func fill(from entry: UserEntry) {
+        // A nickname or notes still as another call sign filled them in are that
+        // operator's, not something typed for this one.
+        if let filledFrom, filledFrom.callSign != entry.callSign {
+            if nickname == filledFrom.nickname { nickname = "" }
+            if persistentNotes == filledFrom.persistentNotes { persistentNotes = "" }
+        }
+        name = entry.name
+        city = entry.city
+        county = entry.county
+        state = entry.state
+        if nickname.isEmpty { nickname = entry.nickname }
+        if persistentNotes.isEmpty { persistentNotes = entry.persistentNotes }
+        filledFrom = entry
+    }
+
+    /// The call sign was changed after a lookup filled in the form: take out
+    /// whatever that lookup put there, so one operator's details can't be saved
+    /// under another. Not while editing a logged check-in, where the change may
+    /// just be correcting a mistyped call sign.
+    private func dropStaleDetails() {
+        guard !isEditing, let filledFrom, filledFrom.callSign != normalizedCall else { return }
+        if name == filledFrom.name { name = "" }
+        if nickname == filledFrom.nickname { nickname = "" }
+        if city == filledFrom.city { city = "" }
+        if county == filledFrom.county { county = "" }
+        if state == filledFrom.state { state = "" }
+        if persistentNotes == filledFrom.persistentNotes { persistentNotes = "" }
+        self.filledFrom = nil
+        status = nil
+    }
+
     /// Look up the main call sign, then every extra line — two call signs,
     /// two lookups.
     private func lookUp() {
@@ -477,17 +505,7 @@ private struct CheckInEditorView: View {
         guard normalizedCall == call else { return }
         status = resolved.source
         if case .notFound = resolved.source { return }
-
-        let entry = resolved.entry
-        lookedUpCall = call
-        name = entry.name
-        city = entry.city
-        county = entry.county
-        state = entry.state
-        // Don't clobber a nickname/notes the user is already typing.
-        // Temporary notes are never pre-filled — they're per-net.
-        if nickname.isEmpty { nickname = entry.nickname }
-        if persistentNotes.isEmpty { persistentNotes = entry.persistentNotes }
+        fill(from: resolved.entry)
     }
 
     /// Look up one extra line. Skips a line already looked up for the call sign
@@ -557,6 +575,7 @@ private struct CheckInEditorView: View {
             set: { newValue in
                 guard let index = additional.firstIndex(where: { $0.id == id }) else { return }
                 additional[index][keyPath: field] = newValue
+                additional[index].dropStaleLookup()
             })
     }
 
@@ -576,7 +595,7 @@ private struct CheckInEditorView: View {
             hasAnnouncement: hasAnnouncement,
             isReceivingStation: isReceivingStation,
             additional: additional,
-            primaryLookedUp: lookedUpCall == normalizedCall,
+            filledFrom: filledFrom,
             keepEditorOpen: keepOpen)
         if saved && keepOpen { resetForm() }
         return saved

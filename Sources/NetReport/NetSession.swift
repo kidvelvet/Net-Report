@@ -34,6 +34,9 @@ final class NetSession {
     var operatorCallSign = ""
     private(set) var operatorRecord: HamRecord?
     private(set) var netStarted = false
+    /// Changes with every new net. Anything that waits on QRZ compares it
+    /// afterwards, so a report or check-in begun for one net can't land in the next.
+    private var netID = UUID()
 
     // MARK: Check-ins
     private(set) var checkIns: [CheckIn] = []
@@ -101,6 +104,8 @@ final class NetSession {
     private static let checkinListFolderKey = "checkinListFolder"
     private static let netReportsFolderKey = "netReportsFolder"
     private var client: QRZClient?
+    private let defaults: UserDefaults
+    private let urlSession: URLSession
 
     // MARK: Report destinations
 
@@ -127,7 +132,7 @@ final class NetSession {
     /// Pick a folder for one kind of report. Passing nil restores the default.
     func setCheckinListDirectory(_ url: URL?) {
         checkinListDirectoryOverride = url
-        UserDefaults.standard.set(url, forKey: Self.checkinListFolderKey)
+        defaults.set(url, forKey: Self.checkinListFolderKey)
         append(log: url == nil
                ? "Check-in lists will use the default folder again."
                : "Check-in lists will be saved to \(checkinListDirectory.path).")
@@ -135,7 +140,7 @@ final class NetSession {
 
     func setNetReportsDirectory(_ url: URL?) {
         netReportsDirectoryOverride = url
-        UserDefaults.standard.set(url, forKey: Self.netReportsFolderKey)
+        defaults.set(url, forKey: Self.netReportsFolderKey)
         append(log: url == nil
                ? "Net reports will use the default folder again."
                : "Net reports will be saved to \(netReportsDirectory.path).")
@@ -182,11 +187,18 @@ final class NetSession {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    init() {
+    /// The defaults are what the app runs with. Tests pass their own settings
+    /// store and network session, and skip restoring a login, so they never
+    /// touch this Mac's preferences, Keychain, or data folder.
+    init(defaults: UserDefaults = .standard,
+         urlSession: URLSession = QRZClient.ephemeralSession,
+         restoringLogin: Bool = true) {
+        self.defaults = defaults
+        self.urlSession = urlSession
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser
         let defaultFolder = docs.appendingPathComponent("Net Report", isDirectory: true)
-        let folder = UserDefaults.standard.url(forKey: Self.dataFolderKey) ?? defaultFolder
+        let folder = defaults.url(forKey: Self.dataFolderKey) ?? defaultFolder
         outputDirectory = folder
 
         // Start on in-memory DBs, then open the real ones. `try!` rather than
@@ -196,13 +208,13 @@ final class NetSession {
         // attacker-influenced input that can make it fail.
         database = try! NetDatabase(path: ":memory:")
         userDatabase = try! UserDatabase(path: ":memory:")
-        checkinListDirectoryOverride = UserDefaults.standard.url(forKey: Self.checkinListFolderKey)
-        netReportsDirectoryOverride = UserDefaults.standard.url(forKey: Self.netReportsFolderKey)
+        checkinListDirectoryOverride = defaults.url(forKey: Self.checkinListFolderKey)
+        netReportsDirectoryOverride = defaults.url(forKey: Self.netReportsFolderKey)
 
         openDatabase(at: folder)
-        restoreCredentials()
+        if restoringLogin { restoreCredentials() }
 
-        needsFirstRunSetup = !UserDefaults.standard.bool(forKey: Self.setupCompleteKey)
+        needsFirstRunSetup = !defaults.bool(forKey: Self.setupCompleteKey)
         if needsFirstRunSetup {
             // The wizard covers sign-in and database setup; suppress the
             // one-off sheets that would otherwise compete with it.
@@ -266,7 +278,7 @@ final class NetSession {
 
     /// Finish the wizard and go to the main window.
     func completeFirstRunSetup() {
-        UserDefaults.standard.set(true, forKey: Self.setupCompleteKey)
+        defaults.set(true, forKey: Self.setupCompleteKey)
         try? database.markSetupDone()
         needsFirstRunSetup = false
         refreshSetupState()
@@ -385,11 +397,11 @@ final class NetSession {
     /// otherwise ask the operator for their QRZ login.
     private func restoreCredentials() {
         if let saved = KeychainStore.load() {
-            client = QRZClient(credentials: saved)
+            client = QRZClient(credentials: saved, session: urlSession)
             qrzUsername = saved.username
             credentialsAreSaved = true
         } else if let env = QRZCredentials.fromEnvironment() {
-            client = QRZClient(credentials: env)
+            client = QRZClient(credentials: env, session: urlSession)
             qrzUsername = env.username
         } else {
             needsCredentials = true
@@ -409,7 +421,7 @@ final class NetSession {
         defer { isBusy = false }
 
         let credentials = QRZCredentials(username: user, password: password)
-        let candidate = QRZClient(credentials: credentials)
+        let candidate = QRZClient(credentials: credentials, session: urlSession)
         do {
             try await candidate.login()
         } catch {
@@ -491,7 +503,7 @@ final class NetSession {
     /// share) and open the database there.
     func chooseDataFolder(url: URL) {
         outputDirectory = url
-        UserDefaults.standard.set(url, forKey: Self.dataFolderKey)
+        defaults.set(url, forKey: Self.dataFolderKey)
         openDatabase(at: url)
         append(log: "Data folder set to \(url.path).")
     }
@@ -527,6 +539,9 @@ final class NetSession {
     // MARK: - Operator setup
 
     func startNet() async {
+        // Return in the call sign field reaches here even while the first
+        // Start Net is still waiting on QRZ.
+        guard !netStarted, !isBusy else { return }
         let call = operatorCallSign.trimmingCharacters(in: .whitespaces).uppercased()
         guard !call.isEmpty else {
             errorMessage = "Enter your call sign first."
@@ -536,7 +551,9 @@ final class NetSession {
 
         // Local directory first, then QRZ — the editor's own precedence, so a
         // known operator starts the net with no network at all.
+        let net = netID
         let resolved = await resolveStation(callSign: call)
+        guard netID == net else { return }
         let entry = resolved.entry
         if case .notFound = resolved.source {
             errorMessage = client == nil
@@ -682,6 +699,14 @@ final class NetSession {
         var currentLookup: Lookup? {
             lookup?.callSign == normalizedCall ? lookup : nil
         }
+
+        /// Forget a lookup once the call sign no longer matches it, along with
+        /// the nickname it filled in — that is the first operator's.
+        mutating func dropStaleLookup() {
+            guard let stale = lookup, currentLookup == nil else { return }
+            if nickname == stale.entry?.nickname { nickname = "" }
+            lookup = nil
+        }
     }
 
     /// Look up one extra line the same way the main call sign is looked up.
@@ -715,43 +740,57 @@ final class NetSession {
         hasAnnouncement: Bool = false,
         isReceivingStation: Bool = false,
         additional: [AdditionalStation] = [],
-        primaryLookedUp: Bool = true,
+        filledFrom: UserEntry? = nil,
         keepEditorOpen: Bool = false
     ) async -> Bool {
+        let net = netID
+        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
+        var form = UserEntry(callSign: call, name: name, nickname: nickname, city: city,
+                             county: county, state: state, persistentNotes: persistentNotes)
+
         // Saved without Look Up: resolve it now, exactly as the extra lines
         // are, and keep whatever is known for every field left blank — rather
         // than writing those blanks over the directory entry.
         var known: UserEntry?
-        if !primaryLookedUp {
-            known = await resolveStation(callSign: callSign).entry
+        if filledFrom?.callSign != call {
+            let found = await resolveStation(callSign: call).entry
+            guard netID == net else { return false }
+            known = found
+            // The call sign was changed after the form was filled in: what is
+            // known about the new one beats details that belong to the old.
+            if let filledFrom, found.hasStationDetails {
+                form = form.removingValues(copiedFrom: filledFrom)
+            }
         }
 
         // Keep the editor open through the primary save so a rejection doesn't
         // close the window and lose what was typed.
         guard saveCheckIn(
-            id: id, callSign: callSign, name: name, nickname: nickname,
-            city: city, county: county, state: state,
-            persistentNotes: persistentNotes, temporaryNotes: temporaryNotes,
+            id: id, callSign: call, name: form.name, nickname: form.nickname,
+            city: form.city, county: form.county, state: form.state,
+            persistentNotes: form.persistentNotes, temporaryNotes: temporaryNotes,
             hasAnnouncement: hasAnnouncement, isReceivingStation: isReceivingStation,
             fillingBlanksFrom: known,
             keepEditorOpen: true
         ) else { return false }
 
-        let fallback = (city: city.trimmingCharacters(in: .whitespaces),
-                        county: county.trimmingCharacters(in: .whitespaces),
-                        state: state.trimmingCharacters(in: .whitespaces))
-        var seen: Set<String> = [callSign.trimmingCharacters(in: .whitespaces).uppercased()]
+        // Where the host actually is, as just saved — the form's own fields are
+        // still blank when the call sign was only resolved on save.
+        let host = id.flatMap { id in checkIns.first { $0.id == id } } ?? checkIns.last
+        let fallback = (city: host?.city ?? "", county: host?.county ?? "", state: host?.state ?? "")
+        var seen: Set<String> = [call]
 
         for station in additional where !station.isBlank {
-            let call = station.normalizedCall
-            guard seen.insert(call).inserted else {
-                append(log: "Skipped duplicate \(call) in this entry.")
+            let extra = station.normalizedCall
+            guard seen.insert(extra).inserted else {
+                append(log: "Skipped duplicate \(extra) in this entry.")
                 continue
             }
-            await addAdditionalStation(call,
+            await addAdditionalStation(extra,
                                        nickname: station.nickname.trimmingCharacters(in: .whitespaces),
                                        lookup: station.currentLookup,
                                        sharingLocation: fallback)
+            guard netID == net else { return false }
         }
 
         if !keepEditorOpen { editorTarget = nil }
@@ -770,11 +809,13 @@ final class NetSession {
         // operator has seen the result — so one call sign costs one lookup,
         // not one in the editor and another on save. Anything else resolves
         // exactly as the editor would: directory first, QRZ on a miss.
+        let net = netID
         var entry: UserEntry
         if let lookup {
             entry = lookup.entry ?? userDatabase.find(callSign: call) ?? UserEntry(callSign: call, name: "")
         } else {
             entry = await resolveStation(callSign: call).entry
+            guard netID == net else { return }
         }
 
         // Persist a nickname typed here; the rest of the row is what the
@@ -964,6 +1005,10 @@ final class NetSession {
         do {
             try database.deleteReport(id: id)
             refreshReportCounts()   // the count and next message number changed
+            // With its row gone the last report can be made again, as after Erase.
+            if let last = lastResult, !reportRows().contains(where: { $0.messageNumber == last.messageNumber }) {
+                lastResult = nil
+            }
             append(log: "Deleted a report row from the report log.")
         } catch {
             errorMessage = "Delete failed: \(error.localizedDescription)"
@@ -1067,7 +1112,7 @@ final class NetSession {
 
     func generateReport() async {
         guard !isGeneratingReport else { return }
-        if let last = lastResult, currentFingerprint == reportedFingerprint {
+        if let last = lastResult, reportStillStands(last) {
             errorMessage = "Nothing has changed since message #\(last.messageNumber) was saved, "
                 + "so no new report was made."
             return
@@ -1085,6 +1130,13 @@ final class NetSession {
             errorMessage = "Traffic messages must be 0 or more."
             return
         }
+
+        // The report is of the net as it stood when Generate was clicked. The
+        // lookup below can take a while, and anything changed during it must
+        // still count as unsaved afterwards.
+        let net = netID
+        let snapshot = currentFingerprint
+        let checkIns = checkIns, nickname = receivingNickname, traffic = trafficMessages
 
         isBusy = true
         defer { isBusy = false }
@@ -1104,6 +1156,7 @@ final class NetSession {
             storeDirectoryInfo(fetched)
             receivingRecord = fetched
         }
+        guard netID == net else { return }
         receivingRecord = receivingRecord ?? local.flatMap { $0.hasStationDetails ? $0.record : nil }
         // A missing record is non-fatal: the form still prints, using the call
         // sign (and nickname, if given) alone.
@@ -1114,16 +1167,16 @@ final class NetSession {
                 userRecord: currentOperatorRecord,
                 receivingStation: receiver,
                 receivingRecord: receivingRecord,
-                receivingNickname: receivingNickname,
+                receivingNickname: nickname,
                 checkIns: checkIns,
-                trafficMessages: trafficMessages,
+                trafficMessages: traffic,
                 outputDirectory: outputDirectory,
                 checkinListDirectory: checkinListDirectoryOverride,
                 netReportsDirectory: netReportsDirectoryOverride,
                 database: database
             )
             lastResult = result
-            reportedFingerprint = currentFingerprint
+            reportedFingerprint = snapshot
             append(log: "Check-in list saved to \(result.checkinListURL.path)")
             append(log: "Net report saved to \(result.netReportURL.path)")
             append(log: "Message #\(result.messageNumber) logged · \(result.totalCheckins) check-ins.")
@@ -1163,6 +1216,18 @@ final class NetSession {
 
     /// What the last report this net generated contained.
     private var reportedFingerprint: ReportFingerprint?
+
+    /// True when making another report would only repeat `last`: same content,
+    /// same folders, and both of its files still there.
+    private func reportStillStands(_ last: NetReportResult) -> Bool {
+        func isFiled(_ url: URL, in folder: URL) -> Bool {
+            url.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path
+                && FileManager.default.fileExists(atPath: url.path)
+        }
+        return currentFingerprint == reportedFingerprint
+            && isFiled(last.checkinListURL, in: checkinListDirectory)
+            && isFiled(last.netReportURL, in: netReportsDirectory)
+    }
 
     /// Guards against a second report starting while one is in flight — two
     /// clicks on Generate would otherwise log two messages.
@@ -1259,7 +1324,8 @@ final class NetSession {
         resetNet()
     }
 
-    private func resetNet() {
+    func resetNet() {
+        netID = UUID()
         operatorCallSign = ""
         operatorRecord = nil
         netStarted = false

@@ -27,7 +27,7 @@
 # NOTE ON GATEKEEPER: this image is ad-hoc signed, not signed with a Developer
 # ID and not notarized, because no Developer ID certificate is present on this
 # machine. macOS will therefore refuse to open the app by double-click on
-# another Mac. The README documents the right-click ▸ Open workaround. To ship
+# another Mac. The README documents the Open Anyway workaround. To ship
 # without that caveat, sign and notarize:
 #   codesign --force --deep --options runtime \
 #     --sign "Developer ID Application: NAME (TEAMID)" dist/NetReport.app
@@ -67,14 +67,18 @@ To install: drag NetReport.app onto the Applications shortcut.
 First launch
 ------------
 This app is open source and built by hand, not signed with a paid Apple
-Developer ID. macOS blocks such apps on first launch with a message like
-"NetReport.app cannot be opened because the developer cannot be verified."
+Developer ID, so macOS says it can't verify it and won't open it at first.
 
 To open it anyway:
 
-  1. Open your Applications folder.
-  2. RIGHT-CLICK (or Control-click) NetReport.app and choose Open.
-  3. Click Open in the dialog that appears.
+  1. Double-click NetReport.app in your Applications folder. When macOS
+     refuses, click Done (not Move to Trash).
+  2. Open System Settings > Privacy & Security and scroll down to Security.
+  3. Next to the message about NetReport, click Open Anyway, then confirm
+     with your login password. The button is only there for about an hour
+     after step 1.
+
+On macOS 14 (Sonoma) you can instead right-click the app and choose Open.
 
 You only need to do this once. Afterwards it opens normally.
 

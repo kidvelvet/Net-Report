@@ -107,12 +107,16 @@ ok "no existing release for $TAG"
 # ---------------------------------------------------------------------------
 say "Building and testing"
 swift build 2>&1 | tail -1
-TEST_OUT="$(swift test 2>&1 | grep -E 'Test run with' | tail -1 || true)"
-[ -n "$TEST_OUT" ] || die "test run produced no result — check: swift test"
-case "$TEST_OUT" in
-    *passed*) ok "${TEST_OUT#*✔ }" ;;
-    *)        die "tests did not pass: $TEST_OUT" ;;
-esac
+# Each test target reports separately, so go by the exit status rather than any
+# one summary line — and still insist on seeing a summary, since a run that
+# found no tests also exits cleanly.
+if ! TEST_OUT="$(swift test 2>&1)"; then
+    printf '%s\n' "$TEST_OUT" | grep -E '✘|error:' | head -20 >&2
+    die "tests did not pass — check: swift test"
+fi
+SUMMARIES="$(printf '%s\n' "$TEST_OUT" | grep -E 'Test run with [1-9]' || true)"
+[ -n "$SUMMARIES" ] || die "test run produced no result — check: swift test"
+while IFS= read -r line; do ok "${line#*✔ }"; done <<< "$SUMMARIES"
 
 say "Building the disk image"
 VERSION="$VERSION" bash "$PROJ/scripts/build-dmg.sh" >/dev/null
@@ -149,11 +153,13 @@ trap 'rm -f "$NOTES"' EXIT
     echo
     echo "## ⚠️ First launch"
     echo
-    echo "macOS will say *\"NetReport.app cannot be opened because the developer cannot be verified.\"* This is expected: the app is open source and ad-hoc signed rather than signed with a paid Apple Developer ID. Nothing is wrong with your download."
+    echo "macOS will say it can't verify NetReport and won't open it. This is expected: the app is open source and ad-hoc signed rather than signed with a paid Apple Developer ID. Nothing is wrong with your download."
     echo
-    echo "1. Install it to **Applications** first (opening straight from the disk image won't work)."
-    echo "2. **Right-click** (or Control-click) **NetReport.app** → **Open**."
-    echo "3. Click **Open** in the dialog."
+    echo "1. Install it to **Applications**, then double-click it there. When macOS refuses, click **Done** (not *Move to Trash*)."
+    echo "2. Open **System Settings → Privacy & Security** and scroll down to **Security**."
+    echo "3. Next to the message about NetReport, click **Open Anyway** and confirm with your login password. The button is only there for about an hour after step 1."
+    echo
+    echo "On macOS 14 (Sonoma) you can instead right-click the app and choose **Open**."
     echo
     echo "Once only. Command-line equivalent:"
     echo
@@ -227,6 +233,14 @@ else
     warn "could not download the asset back (it may still be propagating)"
 fi
 rm -rf "$TMP"
+
+# Immutability is a repository setting, so a release can quietly come out without
+# it; the README promises it.
+if [ "$(gh release view "$TAG" --json isImmutable -q .isImmutable)" = "true" ]; then
+    ok "release is immutable"
+else
+    warn "release is NOT immutable — turn on Settings > General > Releases > release immutability"
+fi
 
 say "Released $TAG"
 echo "https://github.com/$REPO/releases/tag/$TAG"

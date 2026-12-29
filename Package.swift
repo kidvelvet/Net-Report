@@ -46,11 +46,17 @@ let package = Package(
             dependencies: ["NetReportKit"],
             path: "Sources/NetReport"
         ),
-        // swift-testing unit tests for the core. Run with `swift test`.
+        // swift-testing unit tests. Run with `swift test`.
         .testTarget(
             name: "NetReportKitTests",
             dependencies: ["NetReportKit"],
             path: "Tests/NetReportKitTests"
+        ),
+        // The app layer: how a net, its check-ins, and its reports fit together.
+        .testTarget(
+            name: "NetReportTests",
+            dependencies: ["NetReport", "NetReportKit"],
+            path: "Tests/NetReportTests"
         ),
     ]
 )

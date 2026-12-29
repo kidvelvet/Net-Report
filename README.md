@@ -153,6 +153,7 @@ Net Report/
 │     ├─ AnnouncementsView.swift  Announcements / QST window
 │     └─ DatabaseManagerView.swift  Browse, edit, back up, erase both databases
 ├─ Tests/NetReportKitTests/ swift-testing unit tests for the core
+├─ Tests/NetReportTests/    Tests of a net from start to report (fake QRZ, temp data)
 └─ scripts/build-app.sh     Bundle + ad-hoc sign NetReport.app
 ```
 
@@ -163,7 +164,7 @@ Download the `.dmg` from the [latest release][releases], open it, and drag
 
 [releases]: https://github.com/kidvelvet/Net-Report/releases
 
-### First launch: "the developer cannot be verified"
+### First launch: macOS says it can't verify the app
 
 The app is ad-hoc signed, not signed with a paid Apple Developer ID and not
 notarized, so macOS blocks it the first time. This is expected and is not a
@@ -172,10 +173,14 @@ app that hasn't been through Apple's paid signing process.
 
 To open it:
 
-1. Open your **Applications** folder (double-clicking from the disk image won't
-   work — install it first).
-2. **Right-click** (or Control-click) **NetReport.app** and choose **Open**.
-3. Click **Open** in the dialog.
+1. Install it to **Applications** first, then double-click **NetReport.app** there.
+   macOS refuses to open it. Click **Done** (not *Move to Trash*).
+2. Open **System Settings ▸ Privacy & Security** and scroll down to **Security**.
+3. Next to the message about NetReport, click **Open Anyway**, then confirm with
+   your login password. The button is only there for about an hour after step 1.
+
+On macOS 14 (Sonoma) you can instead right-click the app and choose **Open**.
+Newer versions of macOS no longer accept that shortcut.
 
 Only needed once; afterwards it opens normally. If you prefer the command line,
 `xattr -d com.apple.quarantine /Applications/NetReport.app` does the same thing.
@@ -224,9 +229,9 @@ bash scripts/release.sh 1.2.0 --notes-file notes.md  # hand-written "What's new"
 
 It refuses to publish from a dirty tree, an out-of-sync branch, a failing test
 run, or a version that already has a tag or release, and it only pushes the tag
-once the image has built. Because release tags are immutable (see *Security &
-privacy notes*), a pushed tag can't be deleted to start over, so every check
-runs first. Without `--notes-file` it generates notes from the
+once the image has built. Because a published release and its tag can't be
+changed (see *Security & privacy notes*), a mistake has to be fixed with a new
+version, so every check runs first. Without `--notes-file` it generates notes from the
 commit subjects since the previous tag, with the install, Gatekeeper, and
 checksum sections filled in automatically. Requires the
 [GitHub CLI](https://cli.github.com) (`gh auth login` once).
@@ -334,10 +339,13 @@ After that:
   oversized replies are refused before parsing.
 - **The app is signed with the hardened runtime**, which blocks injected
   libraries and debuggers from reaching the QRZ password in memory.
-- **Release tags are immutable.** A repository ruleset blocks moving or
-  deleting `v*` tags, and `main` can't be force-pushed or deleted, so a
-  published release can't be silently rewritten. Each release lists its disk
-  image's SHA-256.
+- **Published releases can't be rewritten.** From 1.2.1 on, releases are
+  published as GitHub *immutable releases*: once out, neither the disk image nor
+  the tag can be replaced. `gh release verify-asset v<version> <file>
+  -R kidvelvet/Net-Report` checks a download against GitHub's signed record.
+  Earlier releases predate this and have only their tags protected, by a ruleset
+  that blocks moving or deleting `v*` tags. `main` can't be force-pushed or
+  deleted. Every release lists its disk image's SHA-256.
 - **Reporting a vulnerability:** see [SECURITY.md](SECURITY.md). Use GitHub's
   private reporting, not a public issue.
 - **Your data never enters this repository.** `.gitignore` excludes the
