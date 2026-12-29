@@ -295,6 +295,11 @@ final class CheckInBatch {
             if fillFromDirectory(i) { continue }
             lookups[id] = Task { await askQRZ(about: call, for: id) }
         }
+        await pendingLookups()
+    }
+
+    /// Wait for lookups already on their way, pauses included.
+    func pendingLookups() async {
         for lookup in lookups.values { await lookup.value }
     }
 

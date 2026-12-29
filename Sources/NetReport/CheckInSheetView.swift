@@ -40,7 +40,8 @@ struct CheckInSheetView: View {
                     Text(isSummary ? "Break — \(count) station\(count == 1 ? "" : "s") to recognize" : "Add Check-ins")
                         .font(.title2.bold())
                     Text(isSummary
-                         ? "Click anything to change it. Submit adds everyone to the net and logs the break."
+                         ? "Click anything to change it. Submit adds everyone to the net, logs the break, "
+                           + "and brings up an empty spreadsheet for the next round."
                          : "Type a call sign and the rest fills in: from your directory, or QRZ.com when "
                            + "you pause. Tab moves across, Return moves down.")
                         .foregroundStyle(.secondary)
@@ -65,12 +66,16 @@ struct CheckInSheetView: View {
                         .help("Close this window. What you have typed is kept for when you reopen it.")
                 }
                 Spacer()
+                TrafficCounter()
+                Spacer()
                 if session.isSubmitting { ProgressView().controlSize(.small) }
                 if isSummary {
+                    Button("Submit and Close") { Task { await session.submitCheckIns(thenClose: true) } }
+                        .help("Add everyone here to the net, log the break, and go back to the main screen")
                     Button("Submit") { Task { await session.submitCheckIns() } }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .help("Add everyone here to the net and log the break (⌘↩)")
+                        .help("Add everyone here to the net, log the break, and start the next round (⌘↩)")
                 } else {
                     Button("Break") { session.takeBreak() }
                         .buttonStyle(.borderedProminent)

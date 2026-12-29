@@ -46,7 +46,12 @@ final class NetSession {
     /// Optional nickname for the receiving operator: replaces their given name on
     /// the radiogram ("Theodore Marks" + "Ted" → "Ted Marks").
     var receivingNickname = ""
-    var trafficMessages = 1
+    /// Pieces of traffic passed during the net, counted as they happen. The net
+    /// report is itself one, so it isn't included here.
+    var additionalTraffic = 0
+    static let trafficRange = 0...99
+    /// What the NTS form shows: the net report plus anything else passed.
+    var trafficTotal: Int { 1 + max(0, additionalTraffic) }
 
     // MARK: Output / status
     private(set) var outputDirectory: URL
@@ -68,6 +73,10 @@ final class NetSession {
     private(set) var isSubmitting = false
 
     enum CheckInPage { case entry, summary }
+
+    // MARK: Closing the net
+    /// True while the question about additional traffic is up.
+    private(set) var isClosingNet = false
 
     // MARK: Database
     private(set) var database: NetDatabase
@@ -626,8 +635,9 @@ final class NetSession {
         checkInPage = .summary
     }
 
-    /// Submit: log everyone on the summary page, then the break.
-    func submitCheckIns() async {
+    /// Submit: log everyone on the summary page, then the break. The window goes
+    /// back to an empty spreadsheet for the next round, or closes.
+    func submitCheckIns(thenClose: Bool = false) async {
         guard !isSubmitting, hasEveryCallSign(batch) else { return }
         isSubmitting = true
         defer { isSubmitting = false }
@@ -636,7 +646,7 @@ final class NetSession {
         guard netID == net else { return }
         logBatch()
         logBreak()
-        checkInPage = nil
+        checkInPage = thenClose ? nil : .entry
     }
 
     private func logBatch() {
@@ -753,9 +763,14 @@ final class NetSession {
         }
     }
 
+    private static let breakLine = "--- BREAK ---"
+
     /// Log a net break, as the original CLI's `break` command did.
     func logBreak() {
-        append(log: "--- BREAK ---")
+        // Submit logs the break too, so Break on the empty spreadsheet after it
+        // is only on the way out.
+        guard log.last != Self.breakLine else { return }
+        append(log: Self.breakLine)
     }
 
     /// Stations flagged as having an announcement or QST to read.
@@ -914,14 +929,34 @@ final class NetSession {
 
     // MARK: - Report
 
-    func generateReport() async {
-        guard !isGeneratingReport else { return }
+    /// Close Net: ask how much additional traffic was passed, before anything is
+    /// printed. Not until the report would be complete, though.
+    func presentCloseNet() {
         guard batch.entered.isEmpty else {
             errorMessage = "Some check-ins haven't been submitted yet. Submit or remove them first, "
                 + "so the report is complete."
             takeBreak()
             return
         }
+        guard !receivingStation.trimmingCharacters(in: .whitespaces).isEmpty else {
+            errorMessage = "Enter the station receiving the net report, or tick NTS on its check-in."
+            return
+        }
+        isClosingNet = true
+    }
+
+    func cancelClosing() { isClosingNet = false }
+
+    /// The answer to that question: create the reports with it.
+    func closeNet(additionalTraffic: Int) async {
+        self.additionalTraffic = min(max(additionalTraffic, Self.trafficRange.lowerBound), Self.trafficRange.upperBound)
+        isClosingNet = false
+        await generateReport()
+    }
+
+    /// Write the check-in list and net report PDFs and log the message.
+    func generateReport() async {
+        guard !isGeneratingReport else { return }
         if let last = lastResult, reportStillStands(last) {
             errorMessage = "Nothing has changed since message #\(last.messageNumber) was saved, "
                 + "so no new report was made."
@@ -936,17 +971,13 @@ final class NetSession {
             return
         }
         receivingStation = receiver
-        guard trafficMessages >= 0 else {
-            errorMessage = "Traffic messages must be 0 or more."
-            return
-        }
 
-        // The report is of the net as it stood when Generate was clicked. The
+        // The report is of the net as it stood when it was closed. The
         // lookup below can take a while, and anything changed during it must
         // still count as unsaved afterwards.
         let net = netID
         let snapshot = currentFingerprint
-        let checkIns = checkIns, nickname = receivingNickname, traffic = trafficMessages
+        let checkIns = checkIns, nickname = receivingNickname, traffic = trafficTotal
 
         isBusy = true
         defer { isBusy = false }
@@ -1021,7 +1052,7 @@ final class NetSession {
             rows: checkIns.map(\.tableRow),
             receivingStation: receivingStation.trimmingCharacters(in: .whitespaces).uppercased(),
             receivingNickname: receivingNickname.trimmingCharacters(in: .whitespaces),
-            trafficMessages: max(0, trafficMessages))
+            trafficMessages: trafficTotal)
     }
 
     /// What the last report this net generated contained.
@@ -1040,14 +1071,14 @@ final class NetSession {
     }
 
     /// Guards against a second report starting while one is in flight — two
-    /// clicks on Generate would otherwise log two messages.
+    /// clicks would otherwise log two messages.
     private var isGeneratingReport = false
 
     /// True when quitting now would lose work: check-ins are logged and the
     /// last report (if any) no longer matches them.
     ///
     /// Compared by content rather than "has a report been made": check-ins
-    /// added after Generate Report used to be silently discarded on quit,
+    /// added after a report was made used to be silently discarded on quit,
     /// because one report had already been made.
     var hasUnsavedNet: Bool {
         netStarted && (batch.waitingCount > 0
@@ -1064,7 +1095,7 @@ final class NetSession {
     /// rescuing the check-in list matters more than a complete NTS form.
     @discardableResult
     func saveUnsavedReports() -> Bool {
-        // Re-checked here, not just when the dialog opened: a Generate Report
+        // Re-checked here, not just when the dialog opened: a report
         // already in flight can finish while the quit dialog is up.
         guard hasUnsavedNet else { return true }
         // Taken down but not submitted is still checked in. Saved as they stand:
@@ -1081,7 +1112,7 @@ final class NetSession {
                 receivingRecord: receivingRecord,
                 receivingNickname: receivingNickname,
                 checkIns: checkIns,
-                trafficMessages: max(0, trafficMessages),
+                trafficMessages: trafficTotal,
                 outputDirectory: outputDirectory,
                 checkinListDirectory: checkinListDirectoryOverride,
                 netReportsDirectory: netReportsDirectoryOverride,
@@ -1109,10 +1140,13 @@ final class NetSession {
         let n = totalCheckins, waiting = batch.waitingCount
         var count = "\(n) check-in\(n == 1 ? "" : "s")"
         if waiting > 0 { count += " and \(waiting) more not yet submitted" }
+        // Saving from these prompts doesn't ask about traffic, so say what the
+        // report will show.
+        let traffic = "The net report would show traffic \(trafficTotal)."
         guard let last = lastResult else {
-            return "A net is in progress with \(count). No report has been generated yet."
+            return "A net is in progress with \(count). It has not been closed yet. \(traffic)"
         }
-        return "The net has changed since message #\(last.messageNumber) was saved: it now has \(count)."
+        return "The net has changed since message #\(last.messageNumber) was saved: it now has \(count). \(traffic)"
     }
 
     /// File ▸ New Net. Clearing a net is as final as quitting, so it asks the
@@ -1150,7 +1184,8 @@ final class NetSession {
         edit = nil
         receivingStation = ""
         receivingNickname = ""
-        trafficMessages = 1
+        additionalTraffic = 0
+        isClosingNet = false
         lastResult = nil
         reportedFingerprint = nil
         log = []

@@ -58,9 +58,10 @@ struct ContentView: View {
                     // sized against each other — during a net you want the log
                     // large, while filling in the report you want the opposite.
                     VSplitView {
-                        ReportPanel()
-                            .padding(12)
-                            .frame(minHeight: 150)
+                        // Scrolls, so the buttons for the finished PDFs can be
+                        // reached however small this pane is.
+                        ScrollView { ReportPanel().padding(12) }
+                            .frame(minHeight: 150, idealHeight: 330)
                         ActivityLog()
                             .padding(12)
                             .frame(minHeight: 120)
@@ -97,6 +98,7 @@ struct ContentView: View {
                 switch activeSheet {
                 case .checkIns:       session.closeCheckIns()
                 case .editCheckIn:    session.cancelEdit()
+                case .closeNet:       session.cancelClosing()
                 case .firstRunSetup:  session.completeFirstRunSetup()
                 case .credentials:    session.dismissCredentialsPrompt()
                 case .databaseSetup:  session.skipSetup()
@@ -111,6 +113,7 @@ struct ContentView: View {
                 case .databaseSetup:      DatabaseSetupView()
                 case .checkIns(let page): CheckInSheetView(page: page)
                 case .editCheckIn(let batch): EditCheckInView(batch: batch)
+                case .closeNet:           CloseNetView()
                 }
             }
             .sessionAlert(when: true)
@@ -123,6 +126,7 @@ struct ContentView: View {
     private var activeSheet: ActiveSheet? {
         if let batch = session.edit { return .editCheckIn(batch) }
         if let page = session.checkInPage { return .checkIns(page) }
+        if session.isClosingNet { return .closeNet }
         if session.needsFirstRunSetup { return .firstRunSetup }
         if session.needsCredentials { return .credentials }
         if session.needsDatabaseSetup { return .databaseSetup }
@@ -135,6 +139,7 @@ struct ContentView: View {
         case databaseSetup
         case checkIns(NetSession.CheckInPage)
         case editCheckIn(CheckInBatch)
+        case closeNet
 
         var id: String {
             switch self {
@@ -144,6 +149,7 @@ struct ContentView: View {
             // The same for both pages, so turning the page isn't a new sheet.
             case .checkIns:               return "checkIns"
             case .editCheckIn:            return "editCheckIn"
+            case .closeNet:               return "closeNet"
             }
         }
     }
@@ -580,6 +586,99 @@ private struct CheckInTable: View {
     }
 }
 
+// MARK: - Traffic and closing the net
+
+/// Counts traffic as it is passed. Shown in the check-in window as well as on
+/// the main screen, since either may be up when it happens.
+struct TrafficCounter: View {
+    @Environment(NetSession.self) private var session
+    /// Label at one side and count at the other, as the report panel's rows are.
+    var spread = false
+
+    var body: some View {
+        @Bindable var session = session
+        HStack {
+            Text("Additional traffic")
+            if spread { Spacer() }
+            Stepper(value: $session.additionalTraffic, in: NetSession.trafficRange) {
+                Text("\(session.additionalTraffic)").monospacedDigit()
+            }
+            .frame(width: spread ? 120 : nil)
+            .accessibilityLabel("Additional traffic")
+        }
+        .help("Pieces of traffic passed during the net, besides the net report itself")
+    }
+}
+
+/// Asked before the reports are created, starting from the running count.
+private struct CloseNetView: View {
+    @Environment(NetSession.self) private var session
+    /// Kept as text: a number field only takes on what was typed once it is
+    /// left, so clicking Create Reports straight away would use the old value.
+    @State private var answer = ""
+    @FocusState private var isFocused: Bool
+
+    /// Nil when the answer isn't a number that makes sense. Blank means none.
+    private var additional: Int? {
+        let text = answer.trimmingCharacters(in: .whitespaces)
+        guard let number = text.isEmpty ? 0 : Int(text), NetSession.trafficRange.contains(number) else { return nil }
+        return number
+    }
+
+    var body: some View {
+        let count = session.totalCheckins
+
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Close the Net").font(.title2.bold())
+            Text("\(count) check-in\(count == 1 ? "" : "s"), reported to \(session.receivingStation).")
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Text("How many additional pieces of traffic were passed?")
+                Spacer()
+                TextField("0", text: $answer)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 50)
+                    .focused($isFocused)
+                Stepper("", value: Binding(get: { additional ?? 0 }, set: { answer = String($0) }),
+                        in: NetSession.trafficRange)
+                    .labelsHidden()
+            }
+            sum("The net report itself", "1").foregroundStyle(.secondary)
+            Divider()
+            sum("Traffic on the NTS form", additional.map { String(1 + $0) } ?? "—").fontWeight(.semibold)
+
+            HStack {
+                Button("Cancel") { session.cancelClosing() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Create Reports") {
+                    if let additional { Task { await session.closeNet(additionalTraffic: additional) } }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(additional == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .onAppear {
+            answer = String(session.additionalTraffic)
+            isFocused = true
+        }
+    }
+
+    /// A figure lined up beneath the one being typed.
+    private func sum(_ label: String, _ figure: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(figure).monospacedDigit().padding(.trailing, 36)
+        }
+    }
+}
+
 // MARK: - Report panel
 
 private struct ReportPanel: View {
@@ -612,36 +711,33 @@ private struct ReportPanel: View {
                     .font(.system(size: max(size - 2, 8)))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Text("Traffic messages")
-                    Spacer()
-                    Stepper(value: $session.trafficMessages, in: 0...99) {
-                        Text("\(session.trafficMessages)").monospacedDigit()
-                    }
-                    .frame(width: 120)
-                }
+                TrafficCounter(spread: true)
+                Text("The form will show \(session.trafficTotal): these, plus the net report itself.")
+                    .font(.system(size: max(size - 2, 8)))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Button {
-                    Task { await session.generateReport() }
+                    session.presentCloseNet()
                 } label: {
-                    Label("Generate Report", systemImage: "doc.badge.plus")
+                    Label("Close Net…", systemImage: "doc.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(session.isBusy
-                          || session.receivingStation.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(session.isBusy)
+                .help("Create the check-in list and the net report on the NTS form")
 
                 if let result = session.lastResult {
                     Divider()
-                    Text(result.nts.summaryText)
-                        .font(.system(size: max(size - 1, 8), design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     HStack {
                         Button("Open Check-in List") { session.openCheckinList() }
                         Button("Open Net Report") { session.openNetReport() }
                         Button("Reveal Folder") { session.revealOutputFolder() }
                     }
+                    Text(result.nts.summaryText)
+                        .font(.system(size: max(size - 1, 8), design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .font(.system(size: size))

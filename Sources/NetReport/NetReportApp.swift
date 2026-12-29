@@ -100,6 +100,8 @@ struct NetReportApp: App {
                 Button("Add Check-ins…") { session.presentAddCheckIn() }
                     .keyboardShortcut("k", modifiers: .command)
                     .disabled(!session.netStarted)
+                Button("Close Net…") { session.presentCloseNet() }
+                    .disabled(!session.netStarted || session.isBusy)
 
                 WindowMenuItems()
 

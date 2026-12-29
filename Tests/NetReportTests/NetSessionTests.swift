@@ -202,9 +202,25 @@ final class NetSessionTests {
         #expect(session.checkIns.map(\.name) == ["Nora Control", "Ann Baker", "Dee Fox"])
         #expect(session.checkIns.map(\.callSign) == ["W7SKW", "K7ABC", "K7DEF"])
         #expect(session.log.last == "--- BREAK ---")
-        #expect(session.checkInPage == nil)
+        #expect(session.checkInPage == .entry)          // an empty spreadsheet, for the next round
         #expect(session.batch.entered.isEmpty)
         #expect(stored("K7DEF", in: session)?.lastName == "Fox")
+
+        session.takeBreak()                             // nobody new: back to the main screen
+        #expect(session.checkInPage == nil)
+        #expect(session.log.filter { $0 == "--- BREAK ---" }.count == 1)
+    }
+
+    @Test func submitAndCloseReturnsToTheMainScreen() async {
+        let session = await runningNet()
+        session.presentAddCheckIn()
+        type("K7ABC", in: session)
+        session.takeBreak()
+        await session.submitCheckIns(thenClose: true)
+        #expect(session.checkInPage == nil)
+        #expect(session.checkIns.count == 2)
+        session.presentAddCheckIn()
+        #expect(session.batch.entered.isEmpty)
     }
 
     @Test func breakWithNobodyWaitingIsJustLogged() async {
@@ -255,12 +271,49 @@ final class NetSessionTests {
         let session = await runningNet()
         session.receivingStation = "W1AW"
         type("K7ABC", in: session)
-        await session.generateReport()
-        #expect(session.reportCount == 0)
+        session.presentCloseNet()
+        #expect(!session.isClosingNet)
         #expect(session.checkInPage == .summary)
-        await session.submitCheckIns()
-        await session.generateReport()
+        await session.submitCheckIns(thenClose: true)
+        session.presentCloseNet()
+        #expect(session.isClosingNet)
+        await session.closeNet(additionalTraffic: 0)
         #expect(session.lastResult?.totalCheckins == 2)
+    }
+
+    // MARK: Traffic
+
+    /// The net report is one piece of traffic; anything else passed adds to it.
+    @Test func additionalTrafficIsAddedToTheReportsOwn() async throws {
+        for (additional, total) in [(0, 1), (2, 3)] {
+            let session = await runningNet()
+            session.receivingStation = "W1AW"
+            session.presentCloseNet()
+            await session.closeNet(additionalTraffic: additional)
+            #expect(!session.isClosingNet)
+            #expect(try #require(session.lastResult).nts.line2.hasSuffix("checkins 1 traffic \(total)"))
+            #expect(session.reportRows().last?.trafficMessages == total)
+        }
+    }
+
+    @Test func trafficCountedDuringTheNetIsUsedWhenSavingOnQuit() async {
+        let session = await runningNet()
+        session.additionalTraffic += 1
+        session.additionalTraffic += 1
+        #expect(session.unsavedNetSummary.contains("traffic 3"))
+        #expect(session.saveUnsavedReports())
+        #expect(session.lastResult?.nts.line2.hasSuffix("traffic 3") == true)
+        session.additionalTraffic += 1                    // passed after the report was made
+        #expect(session.hasUnsavedNet)
+        session.resetNet()
+        #expect(session.additionalTraffic == 0)
+    }
+
+    @Test func closingNeedsAReceivingStation() async {
+        let session = await runningNet()
+        session.presentCloseNet()
+        #expect(!session.isClosingNet)
+        #expect(session.errorMessage?.contains("receiving") == true)
     }
 
     @Test func tickedRowsCarryThrough() async throws {
@@ -508,9 +561,9 @@ final class CheckInBatchTests {
         "K7NIC": UserEntry(callSign: "K7NIC", name: "", nickname: "Nick", notes: "Mobile"),
     ]
     private lazy var batch = CheckInBatch(
-        directory: { [unowned self] in local[$0] },
-        qrz: { [unowned self] call in
-            asked.append(call)
+        directory: { [weak self] in self?.local[$0] },
+        qrz: { [weak self] call in
+            self?.asked.append(call)
             guard ["K7DEF", "K7NIC", "K7ABC"].contains(call) else { return .miss("No record") }
             return .found(HamRecord(callSign: call, name: "Dee Fox", firstName: "Dee", lastName: "Fox",
                                     street: "9 Rd", city: "Bend", county: "Unknown", state: "OR"))
@@ -520,7 +573,6 @@ final class CheckInBatchTests {
     private func typeOut(_ call: String, row: Int = 0) {
         for end in 1...call.count { batch.typeCallSign(String(call.prefix(end)), of: batch.rows[row].id) }
     }
-    private func settle() async throws { try await Task.sleep(for: .milliseconds(150)) }
 
     @Test func directoryAnswersAtOnceWithoutAskingQRZ() {
         typeOut("K7ABC")
@@ -531,17 +583,17 @@ final class CheckInBatchTests {
         #expect(asked.isEmpty)
     }
 
-    @Test func qrzIsAskedOnceAfterAPause() async throws {
+    @Test func qrzIsAskedOnceAfterAPause() async {
         typeOut("K7DEF")
         #expect(asked.isEmpty)
-        try await settle()
+        await batch.pendingLookups()
         #expect(asked == ["K7DEF"])                          // not K7D or K7DE on the way
         #expect(batch.rows[0].lastName == "Fox")
         #expect(batch.rows[0].county == "")                  // QRZ's "Unknown" is a blank cell
         #expect(batch.rows[0].lookup == .qrz)
 
         typeOut("K7DEF", row: 1)                             // remembered, though not yet saved
-        try await settle()
+        await batch.pendingLookups()
         #expect(asked == ["K7DEF"])
         #expect(batch.rows[1].lastName == "Fox")
         #expect(batch.isRepeat(batch.rows[1]) && !batch.isRepeat(batch.rows[0]))
@@ -549,24 +601,24 @@ final class CheckInBatchTests {
 
     /// A directory row with only a nickname and notes still goes to QRZ, and
     /// keeps both.
-    @Test func thinDirectoryRowIsCompletedFromQRZ() async throws {
+    @Test func thinDirectoryRowIsCompletedFromQRZ() async {
         typeOut("K7NIC")
         #expect(batch.rows[0].nickname == "Nick")
-        try await settle()
+        await batch.pendingLookups()
         #expect(batch.rows[0].nickname == "Nick")
         #expect(batch.rows[0].notes == "Mobile")
         #expect(batch.rows[0].city == "Bend")
     }
 
-    @Test func slowAnswerDoesNotReplaceWhatWasTypedMeanwhile() async throws {
+    @Test func slowAnswerDoesNotReplaceWhatWasTypedMeanwhile() async {
         typeOut("K7DEF")
         batch.type("Deedee", in: .firstName, of: batch.rows[0].id)
-        try await settle()
+        await batch.pendingLookups()
         #expect(batch.rows[0].firstName == "Deedee")
         #expect(batch.rows[0].lastName == "Fox")
     }
 
-    @Test func changingTheCallSignChangesTheRest() async throws {
+    @Test func changingTheCallSignChangesTheRest() async {
         typeOut("K7ABC")
         let id = batch.rows[0].id
         batch.type("Has traffic", in: .notes, of: id)
@@ -574,33 +626,34 @@ final class CheckInBatchTests {
         batch.typeCallSign("K7DEF", of: id)
         #expect(batch.rows[0].city == "")                    // Ann's details go at once
         #expect(batch.rows[0].nickname == "")
-        try await settle()
+        await batch.pendingLookups()
         #expect(batch.rows[0].firstName == "Dee")            // even a name typed for the old one
         #expect(batch.rows[0].notes == "Has traffic")        // but notes typed here stay
     }
 
-    @Test func unknownStationSaysSoAndCanBeTypedByHand() async throws {
+    @Test func unknownStationSaysSoAndCanBeTypedByHand() async {
         typeOut("K7ZZZ")
         batch.type("Zed", in: .firstName, of: batch.rows[0].id)
-        try await settle()
+        await batch.pendingLookups()
         #expect(batch.rows[0].lookup == .notFound("No record"))
         #expect(batch.rows[0].firstName == "Zed")
     }
 
-    @Test func refreshAsksQRZButKeepsNicknameAndNotes() async throws {
+    @Test func refreshAsksQRZButKeepsNicknameAndNotes() async {
         typeOut("K7ABC")
         batch.refreshFromQRZ(batch.rows[0].id)
-        try await settle()
+        await batch.pendingLookups()
         #expect(asked == ["K7ABC"])
         #expect(batch.rows[0].firstName == "Dee")
         #expect(batch.rows[0].nickname == "Annie")
         #expect(batch.rows[0].notes == "Liaison")
     }
 
-    @Test func removingARowDropsItsLookup() async throws {
+    @Test func removingARowDropsItsLookup() async {
         typeOut("K7DEF")
         batch.remove(batch.rows[0].id)
-        try await settle()
+        await batch.pendingLookups()
+        try? await Task.sleep(for: .milliseconds(100))       // well past the pause
         #expect(asked.isEmpty)
         #expect(batch.entered.isEmpty)
     }

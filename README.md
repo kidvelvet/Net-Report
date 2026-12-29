@@ -21,8 +21,15 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
 - **Break summary** — **Break** (⌘B) turns to a second page showing everyone taken
   down since the last one, in larger type, so net control can recognize them.
   Click anything to correct it; changing a call sign fills in the right operator.
-  **Submit** (⌘↩) adds them to the net and logs the break. Nobody joins the net
-  before that, and closing the window keeps what was typed.
+  **Submit** (⌘↩) adds them to the net, logs the break, and brings up an empty
+  spreadsheet for the next round; **Submit and Close** goes back to the main
+  screen. Nobody joins the net before that, and closing the window keeps what was
+  typed.
+- **Traffic counter** — count traffic as it is passed, on the main screen or in
+  the check-in window. **Close Net…** asks how many additional pieces were passed,
+  starting from that count, before anything is printed. The net report itself is
+  one, so with nothing else passed the NTS form shows 1, and with two more it
+  shows 3.
 - **Corrections** — the operator is seeded as the first check-in. **Right-click
   any row** in the check-in list to **Edit** it in the same cells, or **Delete**
   it; double-click also opens it.
@@ -294,15 +301,18 @@ After that:
    up and down. The mark beside a call sign shows where its details came from:
    your directory, QRZ, or nowhere (type them in).
 3. Press **Break** (⌘B) to see everyone you have taken down, recognize them, and
-   correct anything by clicking it. **Submit** adds them to the net and logs the
-   break. Go back to step 2 for the next round.
+   correct anything by clicking it. **Submit** adds them to the net, logs the
+   break, and is ready for the next round. **Submit and Close** returns to the main
+   screen, as does **Break** when nobody new has checked in.
 
    Right-click a row in the check-in list to **Edit** or **Delete** it (deleting
    asks "Delete &lt;call sign&gt;?" first).
-4. Enter the **receiving station**, an optional **nickname** for that operator,
-   and the **traffic message** count, then
-   **Generate Report**. Both PDFs are written and the report is logged to the
-   database; use **Open Check-in List** / **Open Net Report** / **Reveal Folder**.
+4. Enter the **receiving station** (or tick **NTS** on its row) and an optional
+   **nickname** for that operator, then **Close Net…**. Answer how many additional
+   pieces of traffic were passed and choose **Create Reports**. Both PDFs are
+   written and the report is logged to the database; use **Open Check-in List** /
+   **Open Net Report** / **Reveal Folder**. The net stays on screen until **New
+   Net**, so a late correction can still be made and the net closed again.
 
 ## Security & privacy notes
 
