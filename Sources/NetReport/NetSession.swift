@@ -1148,20 +1148,40 @@ final class NetSession {
     /// The directory's entry for an operator, to be edited as a whole.
     func operatorToEdit(_ call: String) -> UserEntry? {
         commitOperatorEdits()
-        return userDatabase.find(callSign: call)
+        guard var entry = userDatabase.find(callSign: call) else { return nil }
+        // Text that couldn't be saved is part of it all the same.
+        for (cell, text) in operatorEdits where cell.call == call {
+            (entry.firstName, entry.lastName) = entry.splitName
+            entry[keyPath: cell.field.entryKeyPath] = text
+        }
+        return entry
     }
 
     /// Fill in a saved operator again from QRZ, keeping the nickname and notes.
     /// Returns what went wrong, if anything did.
     func refreshOperator(_ call: String) async -> String? {
         let directory = userDatabase
+        commitOperatorEdits()
+        let before: UserEntry
+        do {
+            guard let entry = try directory.storedEntry(callSign: call) else { return nil }     // just deleted
+            before = entry
+        } catch {
+            return "Could not read \(call) from the directory: \(error.localizedDescription)"
+        }
         switch await askQRZ(call) {
         case .found(var record):
             record.callSign = call          // see storeDirectoryInfo
-            commitOperatorEdits()           // older than this answer
             do {
                 // Another database may have been opened, or the operator deleted.
-                guard directory === userDatabase, try directory.storedEntry(callSign: call) != nil else { return nil }
+                guard directory === userDatabase,
+                      let now = try directory.storedEntry(callSign: call) else { return nil }
+                // What was typed while QRZ was being asked is left alone.
+                if now.name != before.name { record.name = "" }
+                if now.street != before.street { record.street = "" }
+                if now.city != before.city { record.city = "" }
+                if now.county != before.county { record.county = "" }
+                if now.state != before.state { record.state = "" }
                 try directory.saveDirectoryInfo(record)
             } catch {
                 return "Could not save \(call): \(error.localizedDescription)"

@@ -131,15 +131,12 @@ final class CheckInBatch {
         func updating(_ known: UserEntry) -> UserEntry {
             var entry = known
             (entry.firstName, entry.lastName) = known.splitName
-            // QRZ's name goes in whole: half of it with half of another is nobody's.
-            let hasQRZName = lookup == .qrz && !(firstName.isEmpty && lastName.isEmpty)
             for field in Field.allCases {
                 let value = self[keyPath: field.keyPath]
                 // Text no lookup put there was typed, even if a change of call
                 // sign has since let lookups replace it.
                 let isTyped = typed.contains(field) || !value.isEmpty && value != filled[field]
-                let isFromQRZ = lookup == .qrz && field.isFromRecord && !value.isEmpty
-                    || hasQRZName && (field == .firstName || field == .lastName)
+                let isFromQRZ = lookup == .qrz && field.isFromRecord && filled[field] != nil
                 if isTyped || isFromQRZ {
                     entry[keyPath: field.entryKeyPath] = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
@@ -187,7 +184,12 @@ final class CheckInBatch {
         fileprivate mutating func fill(from entry: UserEntry) {
             takeOutFilled()
             keepsDetails = false
-            put(CheckInBatch.values(of: entry))
+            var values = CheckInBatch.values(of: entry)
+            // A name comes whole: half of it with half of another is nobody's.
+            if values[.firstName] != nil || values[.lastName] != nil {
+                for half in [Field.firstName, .lastName] where values[half] == nil { values[half] = "" }
+            }
+            put(values)
             street = entry.street.meaningful ?? ""
         }
 

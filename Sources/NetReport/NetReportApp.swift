@@ -30,8 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A cell still being typed in hasn't been left, so hasn't been saved.
         if let problem = session.commitOperatorEdits(), !Self.quitAnyway(despite: problem) { return .terminateCancel }
         // Closing the net comes back here when it is done, so it is asked about
-        // first. With nothing to lose, quitting is just that.
-        return session.mayGiveUpNet(to: .quit) && session.mayGiveUpOperatorDraft() && session.mayGiveUpAdditions()
+        // first; the editor last, since it stays open if quitting is called off
+        // after its changes are saved. With nothing to lose, nothing is asked.
+        return session.mayGiveUpNet(to: .quit) && session.mayGiveUpAdditions() && session.mayGiveUpOperatorDraft()
             ? .terminateNow : .terminateCancel
     }
 

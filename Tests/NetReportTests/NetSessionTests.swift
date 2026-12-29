@@ -1177,6 +1177,55 @@ final class NetSessionTests {
         #expect([saved.name, saved.firstName, saved.lastName, saved.county] == ["Salem Radio Club", "", "Salem Radio Club", "Marion"])
     }
 
+    @Test func namesAreFilledInWhole() async throws {
+        FakeQRZ.reset(["K7ABC": .init(city: "Salem", state: "OR")])        // no name
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Ann", lastName: "Baker"))
+        session.saveOperator(UserEntry(callSign: "K7CLB", name: "Salem Radio Club", lastName: "Salem Radio Club"))
+        let grid = session.additions
+        // Half typed by hand, where QRZ has nothing: the other half stays.
+        grid.typeCallSign("K7ABC", of: grid.rows[0].id)
+        grid.refreshFromQRZ(grid.rows[0].id)
+        await grid.pendingLookups()
+        grid.type("Annie", in: .firstName, of: grid.rows[0].id)
+        // Typed before the call sign, and replaced by a name with no first half.
+        grid.type("Bob", in: .firstName, of: grid.rows[1].id)
+        grid.typeCallSign("K7CLB", of: grid.rows[1].id)
+        #expect(grid.rows[1].firstName == "" && grid.rows[1].lastName == "Salem Radio Club")
+        session.writeAdditions()
+        #expect(stored("K7ABC", in: session)?.name == "Annie Baker")
+        #expect(stored("K7CLB", in: session)?.name == "Salem Radio Club")
+    }
+
+    @Test func typingDuringARefreshWins() async throws {
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Salem", county: "Marion"))
+        FakeQRZ.holdLookups()
+        let refresh = Task { await session.refreshOperator("K7ABC") }
+        try await until { FakeQRZ.waitingCount == 1 }
+        session.holdOperatorEdit("Bend", in: .init(call: "K7ABC", field: .city))
+        session.holdOperatorEdit("Mobile", in: .init(call: "K7ABC", field: .notes))        // so the city is saved
+        FakeQRZ.releaseLookups()
+        #expect(await refresh.value == nil)
+        session.commitOperatorEdits()
+        let saved = try #require(stored("K7ABC", in: session))
+        #expect([saved.city, saved.county, saved.notes] == ["Bend", "Multnomah", "Mobile"])
+    }
+
+    @Test func theEditorOpensWithTextThatCouldNotBeSaved() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox", city: "Salem"))
+        // Held, as after a failure; there is nothing here to make one happen
+        // that would still let the entry be read.
+        let city = NetSession.DirectoryCell(call: "K7DEF", field: .city)
+        session.holdOperatorEdit("Bend", in: city)
+        var entry = try #require(session.operatorToEdit("K7DEF"))
+        #expect(entry.city == "Bend" && session.heldText(in: city) == nil)
+        entry.street = "1 Main St"
+        session.saveOperator(entry)
+        #expect(stored("K7DEF", in: session)?.city == "Bend" && stored("K7DEF", in: session)?.street == "1 Main St")
+    }
+
     @Test func quittingAsksAboutAnOperatorBeingEdited() {
         let session = signedOut()
         session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker"))
@@ -1233,7 +1282,8 @@ final class NetSessionTests {
         #expect(await session.refreshOperator("K7ABC") == nil)
         let saved = try #require(stored("K7ABC", in: session))
         #expect([saved.name, saved.nickname, saved.notes, saved.city] == ["Ann Baker", "Annie", "Liaison", "Portland"])
-        #expect(await session.refreshOperator("K7ZZZ") != nil)
+        session.saveOperator(UserEntry(callSign: "K7ZZZ", name: "Zed"))
+        #expect(await session.refreshOperator("K7ZZZ")?.contains("No QRZ record") == true)
     }
 
     @Test func refreshingLosesNothing() async throws {
@@ -1248,7 +1298,7 @@ final class NetSessionTests {
                 == ["Pat Lee", "Patty", "1 Main St", "Bend", "Marion"])
 
         try FileManager.default.removeItem(at: folder.appendingPathComponent("users.sqlite"))
-        #expect(await session.refreshOperator("KJ7OLD")?.contains("Could not save") == true)
+        #expect(await session.refreshOperator("KJ7OLD")?.contains("Could not read KJ7OLD") == true)
     }
 
     // MARK: Databases
