@@ -498,7 +498,39 @@ final class NetSessionTests {
         #expect(rows[0].checkins == 2 && rows[0].trafficMessages == 3)
         #expect(rows[0].pdfFile == second.netReportURL.path)
         #expect(session.nextMessageNumber == first.messageNumber + 1)
-        #expect(FileManager.default.fileExists(atPath: first.netReportURL.path))    // never deleted
+    }
+
+    /// The PDFs a correction replaces are kept beside the new ones, unchanged.
+    @Test func correctedReportKeepsTheOriginalsAsBackups() async throws {
+        let files = FileManager.default
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        let first = try #require(session.lastResult)
+        let original = try Data(contentsOf: first.netReportURL)
+
+        for traffic in 1...2 { await session.closeNet(additionalTraffic: traffic, numbering: .keep) }
+        let last = try #require(session.lastResult)
+        #expect(files.fileExists(atPath: last.netReportURL.path))
+        let stem = first.netReportURL.deletingPathExtension().lastPathComponent
+        let folder = first.netReportURL.deletingLastPathComponent()
+        #expect(try Data(contentsOf: folder.appendingPathComponent("\(stem)_backup.pdf")) == original)
+        for kind in [folder, first.checkinListURL.deletingLastPathComponent()] {
+            let names = try files.contentsOfDirectory(atPath: kind.path)
+            #expect(names.count == 3)                                       // the report and two backups
+            #expect(names.filter { $0.contains("_backup") }.count == 2)
+        }
+        #expect(session.log.contains { $0.contains("Original kept as \(stem)_backup.pdf") })
+    }
+
+    @Test func aNewMessageLeavesTheFirstReportAlone() async throws {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        let first = try #require(session.lastResult)
+        await session.closeNet(additionalTraffic: 1, numbering: .new)
+        #expect(FileManager.default.fileExists(atPath: first.netReportURL.path))
+        #expect(session.lastResult?.backups.isEmpty == true)
     }
 
     @Test func closingAgainCanUseANewNumber() async throws {

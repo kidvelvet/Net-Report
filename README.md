@@ -313,9 +313,9 @@ After that:
    written and the report is logged to the database; use **Open Check-in List** /
    **Open Net Report** / **Reveal Folder**. The net stays on screen until **New
    Net**, so a late correction can still be made and the net closed again. You are
-   then asked whether to keep the message number, which updates the logged report,
-   or make a new message. Either way new PDFs are written and the earlier ones are
-   left where they are.
+   then asked whether to keep the message number or make a new message. Keeping it
+   updates the logged report and renames the original PDFs as backups
+   (`…_backup.pdf`) in the same folder; nothing is deleted.
 
 ## Security & privacy notes
 

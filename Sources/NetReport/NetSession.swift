@@ -1037,9 +1037,21 @@ final class NetSession {
             append(log: "Net report saved to \(result.netReportURL.path)")
             append(log: "Message #\(result.messageNumber) \(earlier == nil ? "logged" : "updated")"
                    + " · \(result.totalCheckins) check-ins.")
+            logBackups(of: earlier, in: result)
             refreshSetupState()
         } catch {
             errorMessage = "Failed to generate report: \(error.localizedDescription)"
+        }
+    }
+
+    /// Say what became of the PDFs a correction replaced.
+    private func logBackups(of earlier: NetReportResult?, in result: NetReportResult) {
+        guard let earlier else { return }
+        for backup in result.backups { append(log: "Original kept as \(backup.lastPathComponent)") }
+        for original in [earlier.checkinListURL, earlier.netReportURL]
+        where original != result.checkinListURL && original != result.netReportURL
+            && FileManager.default.fileExists(atPath: original.path) {
+            append(log: "Could not rename the original, so it is still \(original.lastPathComponent)")
         }
     }
 
@@ -1141,6 +1153,7 @@ final class NetSession {
             refreshSetupState()
             append(log: "Saved — check-in list: \(result.checkinListURL.path)")
             append(log: "Saved — net report: \(result.netReportURL.path)")
+            logBackups(of: earlier, in: result)
             return true
         } catch {
             errorMessage = "Could not save the reports: \(error.localizedDescription)"
@@ -1174,7 +1187,8 @@ final class NetSession {
         guard let earlier = replaceableReport else { return .new }
         let alert = NSAlert()
         alert.messageText = "This net was already reported as message #\(earlier.messageNumber)."
-        alert.informativeText = "Keep that number and update the report, or make this a new message?"
+        alert.informativeText = "Keep that number and update the report, or make this a new message? "
+            + "If you keep it, the original PDFs are saved as backups."
         alert.addButton(withTitle: "Keep #\(earlier.messageNumber)")
         alert.addButton(withTitle: "Use New #\(nextMessageNumber)")
         alert.addButton(withTitle: "Cancel")

@@ -954,6 +954,24 @@ struct ReportGenerationTests {
         #expect(db.nextMessageNumber() == result.messageNumber + 1)
     }
 
+    /// With the original gone, a correction made in the same second gets its
+    /// very name, and must not then be set aside as its own backup.
+    @Test func correctionIsNeverMistakenForTheOriginal() throws {
+        let out = tempDir()
+        let db = try NetDatabase(path: out.appendingPathComponent("db.sqlite").path)
+        let first = try generate(in: out, db: db, at: 27)
+        try FileManager.default.removeItem(at: first.checkinListURL)
+        let second = try NetReportBuilder.generate(
+            userCallSign: "W7SKW", userRecord: nil, receivingStation: "W1AW", receivingRecord: nil,
+            checkIns: checkIns, trafficMessages: 2, outputDirectory: out, database: db,
+            replacing: first, date: date(27))
+        #expect(second.checkinListURL == first.checkinListURL)
+        #expect(fileSize(second.checkinListURL) > 1000)
+        #expect(second.backups.map(\.lastPathComponent) == ["net_report_20260221_200027_backup.pdf"])
+        #expect(second.messageNumber == first.messageNumber)
+        #expect(db.reportCount() == 1)
+    }
+
     @Test func honoursStartingNumber() throws {
         let out = tempDir()
         let db = try NetDatabase(path: out.appendingPathComponent("db.sqlite").path)
@@ -1049,6 +1067,19 @@ struct ReportFileTests {
         #expect(try String(contentsOf: victim, encoding: .utf8) == "precious")
         #expect(written.lastPathComponent == "checkin_list_20260221_200027-2.pdf")
         #expect(fileSize(written) > 500)
+    }
+
+    /// A backup never lands on an earlier one, and a missing original is no error.
+    @Test func backupNeverReplacesAnother() throws {
+        let url = tempDir().appendingPathComponent("net_report_x.pdf")
+        for text in ["one", "two"] {
+            try Data(text.utf8).write(to: url)
+            _ = try #require(NetReportBuilder.setAsideAsBackup(url))
+        }
+        let folder = url.deletingLastPathComponent()
+        #expect(try String(contentsOf: folder.appendingPathComponent("net_report_x_backup.pdf"), encoding: .utf8) == "one")
+        #expect(try String(contentsOf: folder.appendingPathComponent("net_report_x_backup-2.pdf"), encoding: .utf8) == "two")
+        #expect(NetReportBuilder.setAsideAsBackup(url) == nil)
     }
 
     @Test func neverReplacesAnExistingReport() throws {

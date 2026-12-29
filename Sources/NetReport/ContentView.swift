@@ -659,6 +659,9 @@ private struct CloseNetView: View {
                 }
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
+                Text(numbering == .keep ? "The original PDFs are kept as backups." : "Both reports are kept.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             HStack {

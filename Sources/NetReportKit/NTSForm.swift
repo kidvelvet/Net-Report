@@ -91,6 +91,9 @@ public struct NetReportResult: Sendable {
     public let messageNumber: Int
     public let totalCheckins: Int
     public let message: String
+    /// Where the PDFs of the report this one corrected are now, when it
+    /// replaced one.
+    public let backups: [URL]
 }
 
 /// Orchestrates a complete net report: assembles the NTS form, renders the PDF,
@@ -194,7 +197,7 @@ public enum NetReportBuilder {
     ///
     /// `replacing` is an earlier report of the same net to correct: its message
     /// number is kept and its row updated, rather than logging a second one. Its
-    /// PDFs are left where they are.
+    /// PDFs are kept too, renamed as backups.
     public static func generate(
         userCallSign: String,
         userRecord: HamRecord?,
@@ -276,13 +279,44 @@ public enum NetReportBuilder {
             )
         }
 
+        // If an original had already gone, the new file may have taken its very
+        // name; that one is the report, not something to set aside.
+        let superseded = (logged == nil ? [] : [earlier?.checkinListURL, earlier?.netReportURL])
+            .compactMap { $0 }.filter { $0 != checkinURL && $0 != netReportURL }
+
         return NetReportResult(
             nts: nts,
             checkinListURL: checkinURL,
             netReportURL: netReportURL,
             messageNumber: messageNumber,
             totalCheckins: total,
-            message: "Saved check-in list and net report."
+            message: "Saved check-in list and net report.",
+            // Last of all, so the originals keep their names if anything above
+            // fails. Not a correction, no backup: a new message leaves the
+            // earlier report standing in its own right.
+            backups: superseded.compactMap(setAsideAsBackup)
         )
+    }
+
+    /// Rename a superseded PDF to `…_backup.pdf` beside the original. Nil when
+    /// that can't be done — it was moved or deleted, say — in which case whatever
+    /// is there is left alone. Never replaces another file.
+    static func setAsideAsBackup(_ url: URL) -> URL? {
+        let folder = url.deletingLastPathComponent()
+        let stem = url.deletingPathExtension().lastPathComponent
+        for attempt in 1...100 {
+            let backup = folder
+                .appendingPathComponent("\(stem)_backup" + (attempt == 1 ? "" : "-\(attempt)"))
+                .appendingPathExtension(url.pathExtension)
+            do {
+                try FileManager.default.moveItem(at: url, to: backup)
+                return backup
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                continue
+            } catch {
+                return nil
+            }
+        }
+        return nil
     }
 }
