@@ -100,21 +100,37 @@ final class FakeQRZ: URLProtocol {
     }
 }
 
+/// Settings held in memory. A real `UserDefaults` suite leaves a file in
+/// ~/Library/Preferences for every test, even once its contents are removed.
+final class MemoryDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func url(forKey key: String) -> URL? { values[key] as? URL }
+    override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ url: URL?, forKey key: String) { values[key] = url }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+}
+
 /// Drives `NetSession` the way the windows do, against a throwaway data folder
-/// and settings store. Serialized: the fake QRZ is shared.
+/// and settings store. Serialized: the fake QRZ is shared. A class so each
+/// test's folder is removed again when it finishes.
 @Suite("Running a net", .serialized, .timeLimit(.minutes(1)))
 @MainActor
-struct NetSessionTests {
+final class NetSessionTests {
     private let folder: URL
-    private let defaults: UserDefaults
+    private let defaults = MemoryDefaults()
 
     init() {
         folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("NetReportAppTests-\(UUID().uuidString)", isDirectory: true)
-        defaults = UserDefaults(suiteName: "NetReportAppTests-\(UUID().uuidString)")!
         defaults.set(folder, forKey: "dataFolder")
         defaults.set(true, forKey: "hasCompletedFirstRunSetup")
         FakeQRZ.reset(Self.world)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: folder)
     }
 
     private static let world: [String: FakeQRZ.Station] = [
@@ -375,7 +391,7 @@ struct NetSessionTests {
 
     @Test func startsWithoutTouchingTheRealDataFolder() {
         let session = signedOut()
-        #expect(session.outputDirectory.standardizedFileURL == folder.standardizedFileURL)
+        #expect(session.outputDirectory.path == folder.path)
         #expect(session.databaseError == nil)
         #expect(!session.isSignedIn)
     }
