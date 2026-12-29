@@ -991,6 +991,19 @@ final class NetSessionTests {
         #expect(session.log.allSatisfy { !$0.contains("BREAK") })
     }
 
+    /// A round is saved in one go; the directory and its count must come out as
+    /// if each had been saved alone.
+    @Test func aRoundSavedTogetherIsAllThere() async throws {
+        let session = await runningNet()
+        let before = session.operatorCount
+        await checkIn("K7ABC", "K7DEF", "k7abc", to: session)
+        #expect(session.operatorCount == before + 2)
+        let reopened = launched()
+        reopened.useDatabase(at: folder)
+        #expect(reopened.operatorRows().map(\.callSign) == ["K7ABC", "K7DEF", "W7SKW"])
+        #expect(stored("K7ABC", in: reopened)?.lastName == "Baker")
+    }
+
     @Test func addingNeedsACallSign() async {
         let session = signedOut()
         session.additions.type("Bob", in: .firstName, of: session.additions.rows[0].id)
@@ -1071,7 +1084,7 @@ final class CheckInBatchTests {
         await batch.pendingLookups()
         #expect(asked == ["K7DEF"])
         #expect(batch.rows[1].lastName == "Fox")
-        #expect(batch.isRepeat(batch.rows[1]) && !batch.isRepeat(batch.rows[0]))
+        #expect(batch.repeats == [batch.rows[1].id])
     }
 
     /// A directory row with only a nickname and notes still goes to QRZ, and
@@ -1137,6 +1150,37 @@ final class CheckInBatchTests {
         for n in 0..<12 { batch.type("x", in: .notes, of: batch.rows[n].id) }
         #expect(batch.rows.count == 13)
         #expect(batch.rows.last?.isBlank == true)
+    }
+
+    /// The counts are kept rather than worked out on demand, so they must
+    /// follow every way a row can change.
+    @Test func countsFollowEveryChange() async {
+        func check(_ what: String) {
+            #expect(batch.enteredCount == batch.entered.count, "\(what)")
+            #expect(batch.waitingCount == batch.rows.count { !$0.normalizedCall.isEmpty }, "\(what)")
+        }
+        check("new")
+        typeOut("K7ABC"); check("known call")
+        #expect(batch.waitingCount == 1)
+        typeOut("K7DEF", row: 1); await batch.finishLookups(); check("from QRZ")
+        batch.type("Bob", in: .firstName, of: batch.rows[2].id); check("details only")
+        #expect(batch.enteredCount == 3 && batch.waitingCount == 2)
+        batch.setAnnouncement(true, of: batch.rows[3].id); check("ticked")
+        batch.setReceivingStation(true, of: batch.rows[4].id); check("NTS")
+        batch.setReceivingStation(true, of: batch.rows[0].id); check("NTS moved")
+        #expect(batch.rows.filter(\.isReceivingStation).map(\.id) == [batch.rows[0].id])
+        batch.typeCallSign("", of: batch.rows[1].id); check("call sign cleared")
+        batch.refreshFromQRZ(batch.rows[0].id); await batch.pendingLookups(); check("refreshed")
+        batch.remove(batch.rows[0].id); check("removed")
+        batch.clear(); check("cleared")
+        #expect(batch.enteredCount == 0 && batch.waitingCount == 0)
+
+        var row = CheckInBatch.Row(editing: CheckIn(callSign: " k7abc ", firstName: "Ann", lastName: "Baker", city: "", county: ""),
+                                   isReceivingStation: false)
+        #expect(row.normalizedCall == "K7ABC")
+        row.hasAnnouncement = true
+        let edit = CheckInBatch(directory: { _ in nil }, qrz: { _ in .miss("") }, editing: (UUID(), row))
+        #expect(edit.waitingCount == 1 && edit.enteredCount == 1)
     }
 
     @Test func caseAndSpacesDoNotMatter() {

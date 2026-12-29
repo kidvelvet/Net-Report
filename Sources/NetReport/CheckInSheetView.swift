@@ -31,7 +31,7 @@ struct CheckInSheetView: View {
 
     var body: some View {
         let batch = session.batch
-        let count = batch.entered.count
+        let count = batch.enteredCount
         let size = fonts.cgSize(isSummary ? .breakSummary : .checkInSheet)
 
         VStack(alignment: .leading, spacing: 12) {
@@ -132,7 +132,7 @@ struct CheckInGrid: View {
 
     @FocusState private var focus: Cell?
 
-    private struct Cell: Hashable {
+    fileprivate struct Cell: Hashable {
         var row: CheckInBatch.Row.ID
         /// Nil for the call sign.
         var field: CheckInBatch.Field?
@@ -143,19 +143,23 @@ struct CheckInGrid: View {
     var body: some View {
         GeometryReader { space in
             let widths = GridWidths(total: space.size.width, size: size, hasTicks: isForNet)
+            let repeats = batch.repeats
             VStack(spacing: 0) {
                 header(widths)
                 ScrollViewReader { scroller in
                     ScrollView {
                         VStack(spacing: 0) {
                             ForEach(Array(rows.enumerated()), id: \.element.id) { number, row in
-                                line(row, number: number + 1, widths)
-                                    .background(number.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
+                                CheckInLine(row: row, number: number + 1, isRepeat: repeats.contains(row.id),
+                                            widths: widths, size: size, wraps: onlyEntered, isForNet: isForNet,
+                                            focused: focus?.row == row.id ? focus : nil,
+                                            batch: batch, focus: $focus, moveDown: moveDown, remove: remove)
+                                    .equatable()
                                     .id(row.id)
                             }
                         }
                     }
-                    .onChange(of: focus) { if let focus { scroller.scrollTo(focus.row) } }
+                    .onChange(of: focus?.row) { _, row in if let row { scroller.scrollTo(row) } }
                     .onKeyPress(.upArrow) { move(-1) }
                     .onKeyPress(.downArrow) { move(1) }
                 }
@@ -197,97 +201,7 @@ struct CheckInGrid: View {
         Text(text).padding(.leading, 6).frame(width: width, alignment: .leading)
     }
 
-    // MARK: Rows
-
-    private func line(_ row: CheckInBatch.Row, number: Int, _ widths: GridWidths) -> some View {
-        HStack(spacing: 0) {
-            if isForNet {
-                tick("NTS", number, Binding(get: { row.isReceivingStation },
-                                            set: { batch.setReceivingStation($0, of: row.id) }))
-                    .frame(width: widths.nts)
-                tick("Announcement", number, Binding(get: { row.hasAnnouncement },
-                                                     set: { batch.setAnnouncement($0, of: row.id) }))
-                    .frame(width: widths.announcement)
-            }
-
-            HStack(spacing: 2) {
-                let isFocused = focus == Cell(row: row.id, field: nil)
-                // Capitals only once it is left: rewriting the text during
-                // typing would throw the insertion point to the end.
-                TextField("", text: Binding(get: { isFocused ? row.callSign : row.normalizedCall },
-                                            set: { batch.typeCallSign($0, of: row.id) }))
-                    .font(.system(size: size, weight: .semibold, design: .monospaced))
-                    .modifier(GridCellStyle(isFocused: isFocused, wraps: false))
-                    .focused($focus, equals: Cell(row: row.id, field: nil))
-                    .onSubmit { moveDown(from: row, in: nil) }
-                    .accessibilityLabel("Call sign, row \(number)")
-                status(row)
-            }
-            .padding(.trailing, 4)
-            .cell(width: widths.callSign)
-
-            ForEach(CheckInBatch.Field.allCases, id: \.self) { field in
-                // The summary is read aloud from, so its cells wrap to show
-                // everything; the entry page keeps to one line per station.
-                TextField("", text: Binding(get: { row[keyPath: field.keyPath] },
-                                            set: { batch.type($0, in: field, of: row.id) }),
-                          axis: onlyEntered ? .vertical : .horizontal)
-                    .font(.system(size: size))
-                    .modifier(GridCellStyle(isFocused: focus == Cell(row: row.id, field: field), wraps: onlyEntered))
-                    .focused($focus, equals: Cell(row: row.id, field: field))
-                    .onSubmit { moveDown(from: row, in: field) }
-                    .accessibilityLabel("\(field.title), row \(number)")
-                    .cell(width: widths[field])
-            }
-
-            HStack(spacing: 6) {
-                if !row.isBlank {
-                    Button { batch.refreshFromQRZ(row.id) } label: { Image(systemName: "arrow.clockwise.icloud") }
-                        .help("Look this call sign up on QRZ.com again. The nickname and notes are kept.")
-                        .disabled(row.normalizedCall.isEmpty)
-                    if batch.editing == nil {
-                        Button { remove(row) } label: { Image(systemName: "minus.circle") }
-                            .help("Remove this row")
-                    }
-                }
-            }
-            .buttonStyle(.borderless)
-            .frame(width: widths.actions)
-        }
-        .frame(minHeight: size + 13)
-        .fixedSize(horizontal: false, vertical: true)
-        .overlay(alignment: .bottom) { Color(nsColor: .gridColor).frame(height: 1) }
-    }
-
-    private func tick(_ name: String, _ number: Int, _ isOn: Binding<Bool>) -> some View {
-        Toggle("", isOn: isOn).toggleStyle(.checkbox).labelsHidden()
-            .accessibilityLabel("\(name), row \(number)")
-    }
-
-    /// Where the row's details came from, and anything to watch out for.
-    @ViewBuilder
-    private func status(_ row: CheckInBatch.Row) -> some View {
-        if batch.isRepeat(row) {
-            icon("exclamationmark.triangle.fill", .orange, "Already in this list. Only the first is saved.")
-        } else if isForNet, batch.editing == nil, session.isCheckedIn(row.normalizedCall) {
-            icon("exclamationmark.triangle.fill", .orange, "Already checked in to this net.")
-        } else {
-            switch row.lookup {
-            case .none, .logged:      EmptyView()
-            case .searching:          ProgressView().controlSize(.mini)
-            case .local:
-                icon("internaldrive.fill", .green, isForNet ? "Filled in from your directory."
-                     : "Already in your directory. Saving updates it.")
-            case .qrz:                icon("antenna.radiowaves.left.and.right", .blue, "Filled in from QRZ.com.")
-            case .notFound(let why):  icon("questionmark.circle.fill", .orange, why)
-            }
-        }
-    }
-
-    private func icon(_ name: String, _ color: Color, _ help: String) -> some View {
-        Image(systemName: name).font(.system(size: max(size - 3, 9))).foregroundStyle(color)
-            .help(help).accessibilityLabel(help)
-    }
+    // MARK: Moving
 
     /// Return moves down the column, except that from anywhere in an entry row
     /// it goes to the next call sign, which is what comes next on the air.
@@ -310,7 +224,149 @@ struct CheckInGrid: View {
         // reported for a row that no longer exists.
         if focus?.row == row.id { focus = nil }
         batch.remove(row.id)
-        if onlyEntered, batch.entered.isEmpty { session.presentAddCheckIn() }
+        if onlyEntered, batch.enteredCount == 0 { session.presentAddCheckIn() }
+    }
+}
+
+/// One row. Compared before it is drawn again, so typing in one row or moving
+/// between cells leaves the others alone: each has eight text fields in it.
+private struct CheckInLine: View, Equatable {
+    @Environment(NetSession.self) private var session
+    let row: CheckInBatch.Row
+    let number: Int
+    /// An earlier row has this call sign.
+    let isRepeat: Bool
+    let widths: GridWidths
+    let size: CGFloat
+    let wraps: Bool
+    let isForNet: Bool
+    /// The active cell, when it is in this row.
+    let focused: CheckInGrid.Cell?
+
+    // The same for as long as the grid is up, so not compared.
+    let batch: CheckInBatch
+    let focus: FocusState<CheckInGrid.Cell?>.Binding
+    let moveDown: (CheckInBatch.Row, CheckInBatch.Field?) -> Void
+    let remove: (CheckInBatch.Row) -> Void
+
+    nonisolated static func == (a: CheckInLine, b: CheckInLine) -> Bool {
+        a.row == b.row && a.number == b.number && a.isRepeat == b.isRepeat && a.focused == b.focused
+            && a.size == b.size && a.widths == b.widths && a.wraps == b.wraps && a.isForNet == b.isForNet
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if isForNet {
+                tick("NTS", number, Binding(get: { row.isReceivingStation },
+                                            set: { batch.setReceivingStation($0, of: row.id) }))
+                    .frame(width: widths.nts)
+                tick("Announcement", number, Binding(get: { row.hasAnnouncement },
+                                                     set: { batch.setAnnouncement($0, of: row.id) }))
+                    .frame(width: widths.announcement)
+            }
+
+            HStack(spacing: 2) {
+                let cell = CheckInGrid.Cell(row: row.id, field: nil), isFocused = focused == cell
+                // Capitals only once it is left: rewriting the text during
+                // typing would throw the insertion point to the end.
+                GridCell(text: isFocused ? row.callSign : row.normalizedCall, label: "Call sign, row \(number)",
+                         font: .system(size: size, weight: .semibold, design: .monospaced),
+                         isFocused: isFocused, wraps: false, cell: cell, focus: focus,
+                         type: { batch.typeCallSign($0, of: row.id) }, submit: { moveDown(row, nil) })
+                    .equatable()
+                status(row)
+            }
+            .padding(.trailing, 4)
+            .cell(width: widths.callSign)
+
+            ForEach(CheckInBatch.Field.allCases, id: \.self) { field in
+                let cell = CheckInGrid.Cell(row: row.id, field: field)
+                GridCell(text: row[keyPath: field.keyPath], label: "\(field.title), row \(number)",
+                         font: .system(size: size), isFocused: focused == cell, wraps: wraps, cell: cell, focus: focus,
+                         type: { batch.type($0, in: field, of: row.id) }, submit: { moveDown(row, field) })
+                    .equatable()
+                    .cell(width: widths[field])
+            }
+
+            HStack(spacing: 6) {
+                if !row.isBlank {
+                    Button { batch.refreshFromQRZ(row.id) } label: { Image(systemName: "arrow.clockwise.icloud") }
+                        .help("Look this call sign up on QRZ.com again. The nickname and notes are kept.")
+                        .disabled(row.normalizedCall.isEmpty)
+                    if batch.editing == nil {
+                        Button { remove(row) } label: { Image(systemName: "minus.circle") }
+                            .help("Remove this row")
+                    }
+                }
+            }
+            .buttonStyle(.borderless)
+            .frame(width: widths.actions)
+        }
+        .frame(minHeight: size + 13)
+        .fixedSize(horizontal: false, vertical: true)
+        .overlay(alignment: .bottom) { Color(nsColor: .gridColor).frame(height: 1) }
+        .background(number.isMultiple(of: 2) ? Color.primary.opacity(0.03) : .clear)
+    }
+
+    private func tick(_ name: String, _ number: Int, _ isOn: Binding<Bool>) -> some View {
+        Toggle("", isOn: isOn).toggleStyle(.checkbox).labelsHidden()
+            .accessibilityLabel("\(name), row \(number)")
+    }
+
+    /// Where the row's details came from, and anything to watch out for.
+    @ViewBuilder
+    private func status(_ row: CheckInBatch.Row) -> some View {
+        if isRepeat {
+            icon("exclamationmark.triangle.fill", .orange, "Already in this list. Only the first is saved.")
+        } else if isForNet, batch.editing == nil, session.isCheckedIn(row.normalizedCall) {
+            icon("exclamationmark.triangle.fill", .orange, "Already checked in to this net.")
+        } else {
+            switch row.lookup {
+            case .none, .logged:      EmptyView()
+            case .searching:          ProgressView().controlSize(.mini)
+            case .local:
+                icon("internaldrive.fill", .green, isForNet ? "Filled in from your directory."
+                     : "Already in your directory. Saving updates it.")
+            case .qrz:                icon("antenna.radiowaves.left.and.right", .blue, "Filled in from QRZ.com.")
+            case .notFound(let why):  icon("questionmark.circle.fill", .orange, why)
+            }
+        }
+    }
+
+    private func icon(_ name: String, _ color: Color, _ help: String) -> some View {
+        Image(systemName: name).font(.system(size: max(size - 3, 9))).foregroundStyle(color)
+            .help(help).accessibilityLabel(help)
+    }
+}
+
+/// One cell of a row, likewise only drawn again when it changes.
+private struct GridCell: View, Equatable {
+    let text: String
+    let label: String
+    let font: Font
+    let isFocused: Bool
+    /// The summary is read aloud from, so its cells wrap to show everything;
+    /// the entry page keeps to one line per station.
+    let wraps: Bool
+    let cell: CheckInGrid.Cell
+
+    // These act on the cell's own row, whatever is in it, so aren't compared.
+    let focus: FocusState<CheckInGrid.Cell?>.Binding
+    let type: (String) -> Void
+    let submit: () -> Void
+
+    nonisolated static func == (a: GridCell, b: GridCell) -> Bool {
+        a.text == b.text && a.label == b.label && a.font == b.font && a.isFocused == b.isFocused
+            && a.wraps == b.wraps && a.cell == b.cell
+    }
+
+    var body: some View {
+        TextField("", text: Binding(get: { text }, set: type), axis: wraps ? .vertical : .horizontal)
+            .font(font)
+            .modifier(GridCellStyle(isFocused: isFocused, wraps: wraps))
+            .focused(focus, equals: cell)
+            .onSubmit(submit)
+            .accessibilityLabel(label)
     }
 }
 
@@ -318,7 +374,7 @@ struct CheckInGrid: View {
 
 /// Column widths, shared by every grid of operators. The narrow columns are fixed for their text size; the rest of
 /// the width is shared out, most of it to the notes.
-struct GridWidths {
+struct GridWidths: Equatable {
     let nts, announcement, callSign, actions: CGFloat
     private let fields: [CheckInBatch.Field: CGFloat]
 

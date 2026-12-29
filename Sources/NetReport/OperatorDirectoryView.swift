@@ -53,8 +53,12 @@ struct OperatorGrid: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(operators.enumerated()), id: \.element.id) { number, entry in
-                                line(entry, widths)
-                                    .background(number.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
+                                OperatorLine(entry: entry, isShaded: !number.isMultiple(of: 2), widths: widths, size: size,
+                                             focused: focus?.call == entry.callSign ? focus : nil,
+                                             isRefreshing: refreshing == entry.callSign, canRefresh: refreshing == nil,
+                                             focus: $focus, moveDown: { _ = move(1) }, refresh: refresh,
+                                             onEdit: onEdit, onDelete: onDelete)
+                                    .equatable()
                             }
                         }
                     }
@@ -85,45 +89,6 @@ struct OperatorGrid: View {
         Text(text).padding(.leading, 6).frame(width: width, alignment: .leading)
     }
 
-    private func line(_ entry: UserEntry, _ widths: GridWidths) -> some View {
-        HStack(spacing: 0) {
-            Text(entry.callSign)
-                .font(.system(size: size, weight: .semibold, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(.horizontal, 6)
-                .frame(width: widths.callSign, alignment: .leading)
-                .help("Changed \(entry.updatedAt). A call sign can't be changed here: delete it and add the right one.")
-            ForEach(CheckInBatch.Field.allCases, id: \.self) { field in
-                let cell = Cell(call: entry.callSign, field: field)
-                OperatorCell(entry: entry, field: field, size: size, isFocused: focus == cell)
-                    .focused($focus, equals: cell)
-                    .onSubmit { _ = move(1) }
-                    .cell(width: widths[field])
-            }
-            HStack(spacing: 6) {
-                if refreshing == entry.callSign {
-                    ProgressView().controlSize(.mini).frame(width: 18)
-                } else {
-                    Button { refresh(entry.callSign) } label: { Image(systemName: "arrow.clockwise.icloud") }
-                        .help("Fill in from QRZ.com. The nickname and notes are kept.")
-                        .disabled(refreshing != nil)
-                }
-                Button { focus = nil; onDelete(entry) } label: { Image(systemName: "minus.circle") }
-                    .help("Delete from the directory…")
-            }
-            .buttonStyle(.borderless)
-            .frame(width: widths.actions)
-        }
-        .frame(minHeight: size + 13)
-        .fixedSize(horizontal: false, vertical: true)
-        .overlay(alignment: .bottom) { Color(nsColor: .gridColor).frame(height: 1) }
-        .contextMenu {
-            Button("Edit All Details…") { focus = nil; onEdit(entry) }
-            Divider()
-            Button("Delete…", role: .destructive) { focus = nil; onDelete(entry) }
-        }
-    }
-
     private func move(_ step: Int) -> KeyPress.Result {
         guard let focus, let i = operators.firstIndex(where: { $0.callSign == focus.call }),
               operators.indices.contains(i + step) else { return .ignored }
@@ -137,6 +102,70 @@ struct OperatorGrid: View {
         Task {
             problem = await session.refreshOperator(call)
             refreshing = nil
+        }
+    }
+}
+
+/// One operator. Compared before it is drawn again, as a check-in's row is.
+private struct OperatorLine: View, Equatable {
+    let entry: UserEntry
+    let isShaded: Bool
+    let widths: GridWidths
+    let size: CGFloat
+    /// The active cell, when it is in this row.
+    let focused: OperatorGrid.Cell?
+    let isRefreshing: Bool
+    let canRefresh: Bool
+
+    // Not compared: what these do doesn't depend on when they were made.
+    let focus: FocusState<OperatorGrid.Cell?>.Binding
+    let moveDown: () -> Void
+    let refresh: (String) -> Void
+    let onEdit: (UserEntry) -> Void
+    let onDelete: (UserEntry) -> Void
+
+    nonisolated static func == (a: OperatorLine, b: OperatorLine) -> Bool {
+        a.entry == b.entry && a.isShaded == b.isShaded && a.widths == b.widths && a.size == b.size
+            && a.focused == b.focused && a.isRefreshing == b.isRefreshing && a.canRefresh == b.canRefresh
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(entry.callSign)
+                .font(.system(size: size, weight: .semibold, design: .monospaced))
+                .textSelection(.enabled)
+                .padding(.horizontal, 6)
+                .frame(width: widths.callSign, alignment: .leading)
+                .help("Changed \(entry.updatedAt). A call sign can't be changed here: delete it and add the right one.")
+            ForEach(CheckInBatch.Field.allCases, id: \.self) { field in
+                let cell = OperatorGrid.Cell(call: entry.callSign, field: field)
+                OperatorCell(entry: entry, field: field, size: size, isFocused: focused == cell)
+                    .focused(focus, equals: cell)
+                    .onSubmit(moveDown)
+                    .cell(width: widths[field])
+            }
+            HStack(spacing: 6) {
+                if isRefreshing {
+                    ProgressView().controlSize(.mini).frame(width: 18)
+                } else {
+                    Button { refresh(entry.callSign) } label: { Image(systemName: "arrow.clockwise.icloud") }
+                        .help("Fill in from QRZ.com. The nickname and notes are kept.")
+                        .disabled(!canRefresh)
+                }
+                Button { focus.wrappedValue = nil; onDelete(entry) } label: { Image(systemName: "minus.circle") }
+                    .help("Delete from the directory…")
+            }
+            .buttonStyle(.borderless)
+            .frame(width: widths.actions)
+        }
+        .frame(minHeight: size + 13)
+        .fixedSize(horizontal: false, vertical: true)
+        .overlay(alignment: .bottom) { Color(nsColor: .gridColor).frame(height: 1) }
+        .background(isShaded ? Color.primary.opacity(0.03) : .clear)
+        .contextMenu {
+            Button("Edit All Details…") { focus.wrappedValue = nil; onEdit(entry) }
+            Divider()
+            Button("Delete…", role: .destructive) { focus.wrappedValue = nil; onDelete(entry) }
         }
     }
 }
@@ -220,7 +249,7 @@ struct AddOperatorsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(session.isSubmitting || session.additions.entered.isEmpty)
+                .disabled(session.isSubmitting || session.additions.enteredCount == 0)
                 .help("Save everyone here, and leave the grid empty for more (⌘↩)")
             }
         }

@@ -20,6 +20,7 @@ import Testing
 import Foundation
 import CoreText
 import CoreGraphics
+import SQLite3
 @testable import NetReportKit
 
 private func tempDir() -> URL {
@@ -378,6 +379,19 @@ struct DatabaseTests {
         #expect(db.reportCount() == 2)
     }
 
+    /// The log is read once for an import, so repeats within the file have to be
+    /// noticed as well as those already logged. The first of them is kept.
+    @Test func importSkipsRepeatsWithinTheFile() throws {
+        let db = try newDB()
+        try db.appendReport(messageNumber: 2, userCallSign: "W7SKW", receivingStation: "W1AW",
+                            checkins: 9, trafficMessages: 1, pdfPath: "mine")
+        let url = tempDir().appendingPathComponent("repeats.csv")
+        try "1,d,W7SKW,W1AW,1,1,first\n2,d,W7SKW,W1AW,1,1,theirs\n1,d,W7SKW,W1AW,2,1,second\n3,d,W7SKW,W1AW,3,1,x\n"
+            .write(to: url, atomically: true, encoding: .utf8)
+        #expect(try db.importCSV(from: url) == 2)
+        #expect(try db.allReports().map(\.pdfFile) == ["first", "mine", "x"])
+    }
+
     /// The original log had a row with a malformed timestamp (`20,00:00`), which
     /// shifts that row's columns. Import must skip or absorb it, not throw.
     @Test func toleratesMalformedRows() throws {
@@ -407,6 +421,31 @@ struct UserDatabaseTests {
     private let theodore = HamRecord(callSign: "W1AW", name: "Theodore Marks",
                                    firstName: "Theodore", lastName: "Marks",
                                    street: "5 Rd", city: "Salem", county: "Marion", state: "OR")
+
+    @Test func savesMadeTogetherAreAllKept() throws {
+        let db = try newDB()
+        try db.together { for call in ["K7ABC", "K7DEF"] { try? db.save(UserEntry(callSign: call, name: "Someone")) } }
+        #expect(try UserDatabase(path: db.path).allEntries().map(\.callSign) == ["K7ABC", "K7DEF"])
+    }
+
+    /// With another Mac holding the database, each save reports its own failure
+    /// without waiting its turn again, and the next one after that works.
+    @Test func savesMadeTogetherFailQuicklyWhileLocked() throws {
+        let db = try newDB(), other = try UserDatabase(path: db.path)
+        try other.exec("BEGIN EXCLUSIVE;")
+        sqlite3_busy_timeout(db.db, 50)
+        var failures = 0
+        let took = try ContinuousClock().measure {
+            try db.together {
+                for n in 0..<20 { do { try db.save(UserEntry(callSign: "K7AB\(n)", name: "")) } catch { failures += 1 } }
+            }
+        }
+        #expect(failures == 20)
+        #expect(took < .seconds(3))
+        try other.exec("COMMIT;")
+        try db.save(UserEntry(callSign: "K7ABC", name: ""))
+        #expect(db.count() == 1)
+    }
 
     /// Re-importing a roster that lacks nickname/notes columns (or has blank
     /// cells) must not wipe what was entered locally.

@@ -68,8 +68,19 @@ struct DatabaseChoiceView: View {
     }
 
     private func look() async {
-        for folder in [current] + others {
-            contents[folder] = await Task.detached { DataFolder.inspect(folder) }.value
+        // All at once, so that one slow share doesn't hold up the rest.
+        await withTaskGroup(of: (URL, DataFolder.Contents).self) { group in
+            for folder in [current] + others {
+                group.addTask {
+                    // Not on Swift's own threads: a share that hangs would keep one.
+                    await withCheckedContinuation { found in
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            found.resume(returning: (folder, DataFolder.inspect(folder)))
+                        }
+                    }
+                }
+            }
+            for await (folder, found) in group { contents[folder] = found }
         }
     }
 

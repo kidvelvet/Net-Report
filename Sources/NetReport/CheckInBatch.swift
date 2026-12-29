@@ -79,8 +79,13 @@ final class CheckInBatch {
         let id = UUID()
         var isReceivingStation = false
         var hasAnnouncement = false
-        /// As typed. `normalizedCall` is how it is looked up and saved.
-        fileprivate(set) var callSign = ""
+        /// As typed. `normalizedCall` is how it is looked up and saved: kept
+        /// rather than worked out each time, as every row is asked for it at
+        /// every keystroke.
+        fileprivate(set) var callSign = "" {
+            didSet { normalizedCall = Self.normalize(callSign) }
+        }
+        private(set) var normalizedCall = ""
         fileprivate(set) var lookup = Lookup.none
 
         fileprivate(set) var firstName = ""
@@ -110,12 +115,15 @@ final class CheckInBatch {
             self.isReceivingStation = isReceivingStation
             hasAnnouncement = checkIn.hasAnnouncement
             callSign = checkIn.callSign
+            normalizedCall = Self.normalize(callSign)       // didSet waits for init
             lookup = .logged
             keepsDetails = true
             put(CheckInBatch.values(of: UserEntry(checkIn: checkIn)))
         }
 
-        var normalizedCall: String { callSign.trimmingCharacters(in: .whitespaces).uppercased() }
+        private static func normalize(_ call: String) -> String {
+            call.trimmingCharacters(in: .whitespaces).uppercased()
+        }
 
         /// Everything in the row that is saved, to tell whether it was changed.
         var contents: [String] {
@@ -193,7 +201,14 @@ final class CheckInBatch {
         case miss(String)
     }
 
-    private(set) var rows: [Row] = []
+    private(set) var rows: [Row] = [] {
+        didSet { countRows() }
+    }
+    /// How many rows have anything in them, and how many of those can be
+    /// submitted: the ones with a call sign. Kept, and only written when they
+    /// change, so that a window showing a count isn't redrawn at every keystroke.
+    private(set) var enteredCount = 0
+    private(set) var waitingCount = 0
     /// The check-in being changed, when this is one row opened for editing.
     let editing: CheckIn.ID?
 
@@ -221,6 +236,7 @@ final class CheckInBatch {
         editing = row?.id
         if let row { rows = [row.row] }
         addBlankRows()
+        countRows()         // didSet waits for init
     }
 
     // MARK: Reading
@@ -228,19 +244,16 @@ final class CheckInBatch {
     /// The rows with anything in them.
     var entered: [Row] { rows.filter { !$0.isBlank } }
 
-    /// Rows that can be submitted: those with a call sign.
-    var waitingCount: Int { rows.count { !$0.normalizedCall.isEmpty } }
-
     /// The first row that has details but no call sign to file them under, as
     /// its number in the spreadsheet.
     var rowMissingCallSign: Int? {
         rows.firstIndex { !$0.isBlank && $0.normalizedCall.isEmpty }.map { $0 + 1 }
     }
 
-    /// True when an earlier row already has this call sign.
-    func isRepeat(_ row: Row) -> Bool {
-        let call = row.normalizedCall
-        return !call.isEmpty && rows.first { $0.normalizedCall == call }?.id != row.id
+    /// Rows whose call sign an earlier row already has.
+    var repeats: Set<Row.ID> {
+        var seen: Set<String> = []
+        return Set(rows.filter { !$0.normalizedCall.isEmpty && !seen.insert($0.normalizedCall).inserted }.map(\.id))
     }
 
     // MARK: Typing
@@ -269,7 +282,9 @@ final class CheckInBatch {
 
     /// Only one station receives the NTS form, so ticking one unticks the rest.
     func setReceivingStation(_ on: Bool, of id: Row.ID) {
-        for i in rows.indices { rows[i].isReceivingStation = on && rows[i].id == id }
+        for i in rows.indices where rows[i].isReceivingStation != (on && rows[i].id == id) {
+            rows[i].isReceivingStation.toggle()
+        }
         addBlankRows()
     }
 
@@ -363,6 +378,12 @@ final class CheckInBatch {
     // MARK: Rows
 
     private func index(_ id: Row.ID) -> Int? { rows.firstIndex { $0.id == id } }
+
+    private func countRows() {
+        let entered = rows.count { !$0.isBlank }, waiting = rows.count { !$0.normalizedCall.isEmpty }
+        if entered != enteredCount { enteredCount = entered }
+        if waiting != waitingCount { waitingCount = waiting }
+    }
 
     /// Always leave an empty row to type into, as a spreadsheet does.
     private func addBlankRows() {

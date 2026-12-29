@@ -260,14 +260,16 @@ public final class NetDatabase: SQLiteStore {
             INSERT INTO net_reports
               (message_number, timestamp, user_call_sign, receiving_station,
                checkins, traffic_messages, pdf_file)
-            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
-            WHERE NOT EXISTS (SELECT 1 FROM net_reports WHERE message_number = ?1);
+            VALUES (?, ?, ?, ?, ?, ?, ?);
             """)
         defer { sqlite3_finalize(stmt) }
 
-        try exec("BEGIN TRANSACTION;")
+        // Immediate: what is read next must still hold when the rows go in.
+        try exec("BEGIN IMMEDIATE;")
         var imported = 0
         do {
+            // Read once, rather than searching the log again for every line.
+            var logged = try messageNumbers()
             for line in lines {
                 let fields = Self.parseCSVLine(line)
                 guard fields.count >= 7 else { continue }
@@ -275,7 +277,8 @@ public final class NetDatabase: SQLiteStore {
                 // Skip the header row, rows without a numeric message number,
                 // and absurd values that would overflow later arithmetic.
                 guard let messageNumber = Int(first),
-                      (0...Self.maxAllowedMessageNumber).contains(messageNumber)
+                      (0...Self.maxAllowedMessageNumber).contains(messageNumber),
+                      logged.insert(messageNumber).inserted
                 else { continue }
 
                 sqlite3_reset(stmt)
@@ -287,7 +290,7 @@ public final class NetDatabase: SQLiteStore {
                 sqlite3_bind_int64(stmt, 6, Int64(Int(fields[5].trimmingCharacters(in: .whitespaces)) ?? 0))
                 bindText(stmt, 7, fields[6])
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
-                imported += Int(sqlite3_changes(db))
+                imported += 1
             }
             try exec("COMMIT;")
         } catch {
@@ -296,6 +299,14 @@ public final class NetDatabase: SQLiteStore {
         }
         try markSetupDone()
         return imported
+    }
+
+    private func messageNumbers() throws -> Set<Int> {
+        let stmt = try prepare("SELECT message_number FROM net_reports;")
+        defer { sqlite3_finalize(stmt) }
+        var numbers: Set<Int> = []
+        while sqlite3_step(stmt) == SQLITE_ROW { numbers.insert(Int(sqlite3_column_int64(stmt, 0))) }
+        return numbers
     }
 
     /// Delete one logged report by row id.

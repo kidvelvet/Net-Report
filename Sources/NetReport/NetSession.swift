@@ -758,14 +758,29 @@ final class NetSession {
 
     private func logBatch() {
         var seen: Set<String> = []
-        for row in batch.entered where !row.normalizedCall.isEmpty {
-            guard seen.insert(row.normalizedCall).inserted else {
-                append(log: "Skipped a second entry for \(row.normalizedCall).")
-                continue
+        saveTogether {
+            for row in batch.entered where !row.normalizedCall.isEmpty {
+                guard seen.insert(row.normalizedCall).inserted else {
+                    append(log: "Skipped a second entry for \(row.normalizedCall).")
+                    continue
+                }
+                log(row)
             }
-            log(row)
         }
         batch.clear()
+    }
+
+    /// Save several operators in one go. False when they couldn't be.
+    @discardableResult
+    private func saveTogether(_ saves: () -> Void) -> Bool {
+        do {
+            try userDatabase.together(saves)
+            return true
+        } catch {
+            errorMessage = "Could not save to the operator directory: \(error.localizedDescription)"
+            refreshOperatorCount()          // it was counted as they went in
+            return false
+        }
     }
 
     private func hasEveryCallSign(_ batch: CheckInBatch) -> Bool {
@@ -982,8 +997,11 @@ final class NetSession {
     /// The same at once, as they stand, for quitting.
     func writeAdditions() {
         // The first of a repeated call sign wins, as in a net.
-        for row in additions.rows where !row.normalizedCall.isEmpty && !additions.isRepeat(row) {
-            saveDetails(of: row, evenIfBare: true)
+        let repeats = additions.repeats
+        saveTogether {
+            for row in additions.rows where !row.normalizedCall.isEmpty && !repeats.contains(row.id) {
+                saveDetails(of: row, evenIfBare: true)
+            }
         }
         additions.clear()
     }

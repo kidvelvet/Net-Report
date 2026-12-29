@@ -260,6 +260,32 @@ public class SQLiteStore {
         }
     }
 
+    /// Run `writes` so that they reach the disk together. Each would otherwise be
+    /// flushed on its own, which is slow on a share or a backup drive.
+    ///
+    /// When the database can't be locked for it, they run one by one, and each
+    /// reports its own failure; having waited for the lock once, they don't each
+    /// wait again. This throws when they couldn't be kept, in which case none of
+    /// them was.
+    public func together(_ writes: () -> Void) throws {
+        // Immediate, so as to wait for another Mac's write here rather than have
+        // one of these refused halfway.
+        let isOne = (try? exec("BEGIN IMMEDIATE;")) != nil
+        guard isOne else {
+            sqlite3_busy_timeout(db, 0)
+            writes()
+            sqlite3_busy_timeout(db, Self.busyTimeoutMilliseconds)
+            return
+        }
+        writes()
+        do {
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
     func prepare(_ sql: String) throws -> OpaquePointer {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {

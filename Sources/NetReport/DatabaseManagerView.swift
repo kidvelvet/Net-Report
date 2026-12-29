@@ -36,6 +36,8 @@ struct DatabaseManagerView: View {
 
     var body: some View {
         @Bindable var session = session
+        // Once: searching the whole directory is the slow part of each keystroke.
+        let shown = kind == .operators ? shownOperators : []
 
         VStack(spacing: 0) {
             Picker("Database", selection: $kind) {
@@ -53,12 +55,12 @@ struct DatabaseManagerView: View {
                     .frame(maxHeight: .infinity)
             } else {
                 switch kind {
-                case .operators: operatorDirectory
+                case .operators: operatorDirectory(shown)
                 case .reports:   reportTable
                 }
 
                 Divider()
-                footer
+                footer(shown.count)
             }
         }
         .frame(minWidth: 900, idealWidth: 1140, minHeight: 420, idealHeight: 560)
@@ -118,7 +120,7 @@ struct DatabaseManagerView: View {
 
     // MARK: - Tables
 
-    private var operatorDirectory: some View {
+    private func operatorDirectory(_ shown: [UserEntry]) -> some View {
         VStack(spacing: 0) {
             HStack {
                 Button("Add Operators…", systemImage: "plus") { session.isAddingOperators = true }
@@ -133,14 +135,14 @@ struct DatabaseManagerView: View {
                 FontSizeControl(box: .operatorDirectory)
             }
             .padding(12)
-            OperatorGrid(operators: shownOperators, size: fonts.cgSize(.operatorDirectory),
+            OperatorGrid(operators: shown, size: fonts.cgSize(.operatorDirectory),
                          onEdit: { editingOperator = $0 },
                          onDelete: { pendingOperatorDelete = $0.callSign })
                 .overlay {
                     if operators.isEmpty {
                         ContentUnavailableView("No Operators Yet", systemImage: "person.2",
                                                description: Text("Add Operators, or take check-ins on a net."))
-                    } else if shownOperators.isEmpty {
+                    } else if shown.isEmpty {
                         ContentUnavailableView.search(text: search)
                     }
                 }
@@ -182,9 +184,9 @@ struct DatabaseManagerView: View {
 
     // MARK: - Footer
 
-    private var footer: some View {
+    private func footer(_ shownCount: Int) -> some View {
         HStack {
-            Text(countLabel).foregroundStyle(.secondary).font(.callout)
+            Text(countLabel(shownCount)).foregroundStyle(.secondary).font(.callout)
             Spacer()
             Button("Back Up…") { session.backupDatabase(kind) }
             Button("Erase All…", role: .destructive) {
@@ -195,10 +197,10 @@ struct DatabaseManagerView: View {
         .padding(12)
     }
 
-    private var countLabel: String {
+    private func countLabel(_ shownCount: Int) -> String {
         switch kind {
         case .operators:
-            return (shownOperators.count < operators.count ? "\(shownOperators.count) of " : "")
+            return (shownCount < operators.count ? "\(shownCount) of " : "")
                 + "\(operators.count) operator\(operators.count == 1 ? "" : "s") · \(kind.fileName)"
         case .reports:
             return "\(reports.count) report\(reports.count == 1 ? "" : "s") · \(kind.fileName)"
