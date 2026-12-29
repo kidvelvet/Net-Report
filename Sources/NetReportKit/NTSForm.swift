@@ -191,6 +191,10 @@ public enum NetReportBuilder {
     /// PDFs — the check-in list (in `Checkin List/`) and the radiogram net report
     /// (in `Net Reports/`) — and logging a row in the database. Returns the
     /// resolved NTS form and both paths.
+    ///
+    /// `replacing` is an earlier report of the same net to correct: its message
+    /// number is kept and its row updated, rather than logging a second one. Its
+    /// PDFs are left where they are.
     public static func generate(
         userCallSign: String,
         userRecord: HamRecord?,
@@ -203,6 +207,7 @@ public enum NetReportBuilder {
         checkinListDirectory: URL? = nil,
         netReportsDirectory: URL? = nil,
         database: NetDatabase,
+        replacing earlier: NetReportResult? = nil,
         date: Date = Date()
     ) throws -> NetReportResult {
         let fm = FileManager.default
@@ -217,7 +222,11 @@ public enum NetReportBuilder {
         try fm.createDirectory(at: checkinDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: netReportDir, withIntermediateDirectories: true)
 
-        let messageNumber = database.nextMessageNumber()
+        let logged = earlier.flatMap { report in
+            database.reportID(messageNumber: report.messageNumber, pdfPath: report.netReportURL.path)
+                .map { (id: $0, number: report.messageNumber) }
+        }
+        let messageNumber = logged?.number ?? database.nextMessageNumber()
         let total = checkIns.count
 
         let nts = makeNTSForm(
@@ -245,15 +254,27 @@ public enum NetReportBuilder {
 
         // Log the net report (radiogram) as the recorded artifact, matching the
         // single pdf_file column the original CSV used.
-        try database.appendReport(
-            messageNumber: messageNumber,
-            userCallSign: userCallSign,
-            receivingStation: receivingStation,
-            checkins: total,
-            trafficMessages: trafficMessages,
-            pdfPath: netReportURL.path,
-            timestamp: date
-        )
+        if let logged {
+            try database.updateReport(
+                id: logged.id,
+                userCallSign: userCallSign,
+                receivingStation: receivingStation,
+                checkins: total,
+                trafficMessages: trafficMessages,
+                pdfPath: netReportURL.path,
+                timestamp: date
+            )
+        } else {
+            try database.appendReport(
+                messageNumber: messageNumber,
+                userCallSign: userCallSign,
+                receivingStation: receivingStation,
+                checkins: total,
+                trafficMessages: trafficMessages,
+                pdfPath: netReportURL.path,
+                timestamp: date
+            )
+        }
 
         return NetReportResult(
             nts: nts,

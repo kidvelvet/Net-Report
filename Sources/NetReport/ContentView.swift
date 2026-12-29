@@ -616,6 +616,7 @@ private struct CloseNetView: View {
     /// Kept as text: a number field only takes on what was typed once it is
     /// left, so clicking Create Reports straight away would use the old value.
     @State private var answer = ""
+    @State private var numbering = NetSession.MessageNumbering.keep
     @FocusState private var isFocused: Bool
 
     /// Nil when the answer isn't a number that makes sense. Blank means none.
@@ -649,12 +650,23 @@ private struct CloseNetView: View {
             Divider()
             sum("Traffic on the NTS form", additional.map { String(1 + $0) } ?? "—").fontWeight(.semibold)
 
+            if let earlier = session.replaceableReport {
+                Divider()
+                Text("This net was already reported as message #\(earlier.messageNumber).")
+                Picker("Message number", selection: $numbering) {
+                    Text("Keep #\(earlier.messageNumber) and update the report").tag(NetSession.MessageNumbering.keep)
+                    Text("Make a new message, #\(session.nextMessageNumber)").tag(NetSession.MessageNumbering.new)
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+            }
+
             HStack {
                 Button("Cancel") { session.cancelClosing() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Create Reports") {
-                    if let additional { Task { await session.closeNet(additionalTraffic: additional) } }
+                    if let additional { Task { await session.closeNet(additionalTraffic: additional, numbering: numbering) } }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)

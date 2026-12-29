@@ -431,7 +431,8 @@ final class NetSessionTests {
         #expect(session.hasUnsavedNet)
         #expect(session.saveUnsavedReports())
         #expect(!session.hasUnsavedNet)
-        #expect(session.reportCount == 2)
+        #expect(session.reportCount == 1)               // the same message, updated
+        #expect(session.reportRows().first?.checkins == 2)
     }
 
     @Test func generatingTwiceLogsOneMessage() async {
@@ -464,7 +465,7 @@ final class NetSessionTests {
         await session.generateReport()
         try FileManager.default.removeItem(at: #require(session.lastResult).checkinListURL)
         await session.generateReport()
-        #expect(session.reportCount == 2)
+        #expect(session.reportCount == 1)
         #expect(FileManager.default.fileExists(atPath: try #require(session.lastResult).checkinListURL.path))
     }
 
@@ -475,8 +476,54 @@ final class NetSessionTests {
         let elsewhere = folder.appendingPathComponent("elsewhere", isDirectory: true)
         session.setCheckinListDirectory(elsewhere)
         await session.generateReport()
-        #expect(session.reportCount == 2)
+        #expect(session.reportCount == 1)
         #expect(session.lastResult?.checkinListURL.deletingLastPathComponent().lastPathComponent == "elsewhere")
+    }
+
+    /// Closing again after a correction: one report, its number kept.
+    @Test func closingAgainCanKeepTheMessageNumber() async throws {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        let first = try #require(session.lastResult)
+        #expect(session.replaceableReport?.messageNumber == first.messageNumber)
+
+        await checkIn("K7ABC", to: session)
+        await session.closeNet(additionalTraffic: 2, numbering: .keep)
+        let second = try #require(session.lastResult)
+        #expect(second.messageNumber == first.messageNumber)
+        #expect(second.nts.messageNumber == first.nts.messageNumber)
+        let rows = session.reportRows()
+        #expect(rows.count == 1)
+        #expect(rows[0].checkins == 2 && rows[0].trafficMessages == 3)
+        #expect(rows[0].pdfFile == second.netReportURL.path)
+        #expect(session.nextMessageNumber == first.messageNumber + 1)
+        #expect(FileManager.default.fileExists(atPath: first.netReportURL.path))    // never deleted
+    }
+
+    @Test func closingAgainCanUseANewNumber() async throws {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        await session.closeNet(additionalTraffic: 0, numbering: .new)    // asked for, so even unchanged
+        #expect(session.reportRows().map(\.messageNumber) == [1, 2])
+    }
+
+    /// The same number in another data folder is somebody else's report.
+    @Test func numberIsNotKeptAcrossDataFolders() async throws {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        let elsewhere = folder.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try NetDatabase(path: elsewhere.appendingPathComponent("netreport.sqlite").path)
+            .appendReport(messageNumber: 1, userCallSign: "K7DEF", receivingStation: "W1AW",
+                          checkins: 9, trafficMessages: 1, pdfPath: "/elsewhere.pdf")
+        session.chooseDataFolder(url: elsewhere)
+        #expect(session.replaceableReport == nil)
+        await session.closeNet(additionalTraffic: 1)
+        #expect(session.reportRows().map(\.messageNumber) == [1, 2])
+        #expect(session.reportRows().first?.checkins == 9)
     }
 
     @Test func deletingTheLastReportAllowsMakingItAgain() async throws {

@@ -312,7 +312,10 @@ After that:
    pieces of traffic were passed and choose **Create Reports**. Both PDFs are
    written and the report is logged to the database; use **Open Check-in List** /
    **Open Net Report** / **Reveal Folder**. The net stays on screen until **New
-   Net**, so a late correction can still be made and the net closed again.
+   Net**, so a late correction can still be made and the net closed again. You are
+   then asked whether to keep the message number, which updates the logged report,
+   or make a new message. Either way new PDFs are written and the earlier ones are
+   left where they are.
 
 ## Security & privacy notes
 

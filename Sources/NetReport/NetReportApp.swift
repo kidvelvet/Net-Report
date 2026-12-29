@@ -45,7 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .alertFirstButtonReturn:
                 // Don't quit on a failed save, or the work is lost anyway —
                 // the session surfaces why.
-                return session.saveUnsavedReports() ? .terminateNow : .terminateCancel
+                guard let numbering = session.askNumbering() else { return .terminateCancel }
+                return session.saveUnsavedReports(numbering: numbering) ? .terminateNow : .terminateCancel
             case .alertSecondButtonReturn:
                 return .terminateNow
             default:

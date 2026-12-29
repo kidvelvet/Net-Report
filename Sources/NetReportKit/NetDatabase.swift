@@ -179,6 +179,45 @@ public final class NetDatabase: SQLiteStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
     }
 
+    /// The row logged for a report, found by its number and file together: after
+    /// switching databases, the same number may be somebody else's report.
+    public func reportID(messageNumber: Int, pdfPath: String) -> Int64? {
+        guard let stmt = try? prepare("""
+            SELECT id FROM net_reports WHERE message_number = ? AND pdf_file = ? ORDER BY id DESC LIMIT 1;
+            """) else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(messageNumber))
+        bindText(stmt, 2, pdfPath)
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : nil
+    }
+
+    /// Correct a report already logged, keeping its message number.
+    public func updateReport(
+        id: Int64,
+        userCallSign: String,
+        receivingStation: String,
+        checkins: Int,
+        trafficMessages: Int,
+        pdfPath: String,
+        timestamp: Date = Date()
+    ) throws {
+        let stmt = try prepare("""
+            UPDATE net_reports
+            SET timestamp = ?, user_call_sign = ?, receiving_station = ?,
+                checkins = ?, traffic_messages = ?, pdf_file = ?
+            WHERE id = ?;
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, SQLiteStore.timestampString(timestamp))
+        bindText(stmt, 2, userCallSign)
+        bindText(stmt, 3, receivingStation)
+        sqlite3_bind_int64(stmt, 4, Int64(checkins))
+        sqlite3_bind_int64(stmt, 5, Int64(trafficMessages))
+        bindText(stmt, 6, pdfPath)
+        sqlite3_bind_int64(stmt, 7, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+    }
+
     /// All reports, ordered by message number.
     public func allReports() throws -> [ReportRecord] {
         let stmt = try prepare("""

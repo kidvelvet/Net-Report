@@ -78,6 +78,19 @@ final class NetSession {
     /// True while the question about additional traffic is up.
     private(set) var isClosingNet = false
 
+    /// What to do about the message number when a net is reported again.
+    enum MessageNumbering { case keep, new }
+
+    /// This net's earlier report, when there is one that can still be updated.
+    /// Its row may be gone, or the data folder changed, since it was made.
+    var replaceableReport: NetReportResult? {
+        lastResult.flatMap { isLogged($0) ? $0 : nil }
+    }
+
+    private func isLogged(_ report: NetReportResult) -> Bool {
+        database.reportID(messageNumber: report.messageNumber, pdfPath: report.netReportURL.path) != nil
+    }
+
     // MARK: Database
     private(set) var database: NetDatabase
     /// Local operator directory — a *separate* database from the report log.
@@ -825,9 +838,7 @@ final class NetSession {
             try database.deleteReport(id: id)
             refreshReportCounts()   // the count and next message number changed
             // With its row gone the last report can be made again, as after Erase.
-            if let last = lastResult, !reportRows().contains(where: { $0.messageNumber == last.messageNumber }) {
-                lastResult = nil
-            }
+            if let last = lastResult, !isLogged(last) { lastResult = nil }
             append(log: "Deleted a report row from the report log.")
         } catch {
             errorMessage = "Delete failed: \(error.localizedDescription)"
@@ -947,17 +958,19 @@ final class NetSession {
 
     func cancelClosing() { isClosingNet = false }
 
-    /// The answer to that question: create the reports with it.
-    func closeNet(additionalTraffic: Int) async {
+    /// The answer to that question: create the reports with it. When the net was
+    /// already reported, the answer also says whose message number to use.
+    func closeNet(additionalTraffic: Int, numbering: MessageNumbering = .keep) async {
         self.additionalTraffic = min(max(additionalTraffic, Self.trafficRange.lowerBound), Self.trafficRange.upperBound)
         isClosingNet = false
-        await generateReport()
+        await generateReport(numbering: numbering)
     }
 
-    /// Write the check-in list and net report PDFs and log the message.
-    func generateReport() async {
+    /// Write the check-in list and net report PDFs and log the message, or
+    /// update the one this net already has.
+    func generateReport(numbering: MessageNumbering = .keep) async {
         guard !isGeneratingReport else { return }
-        if let last = lastResult, reportStillStands(last) {
+        if numbering == .keep, let last = lastResult, reportStillStands(last) {
             errorMessage = "Nothing has changed since message #\(last.messageNumber) was saved, "
                 + "so no new report was made."
             return
@@ -1002,6 +1015,7 @@ final class NetSession {
         // A missing record is non-fatal: the form still prints, using the call
         // sign (and nickname, if given) alone.
 
+        let earlier = numbering == .keep ? replaceableReport : nil
         do {
             let result = try NetReportBuilder.generate(
                 userCallSign: operatorCallSign,
@@ -1014,13 +1028,15 @@ final class NetSession {
                 outputDirectory: outputDirectory,
                 checkinListDirectory: checkinListDirectoryOverride,
                 netReportsDirectory: netReportsDirectoryOverride,
-                database: database
+                database: database,
+                replacing: earlier
             )
             lastResult = result
             reportedFingerprint = snapshot
             append(log: "Check-in list saved to \(result.checkinListURL.path)")
             append(log: "Net report saved to \(result.netReportURL.path)")
-            append(log: "Message #\(result.messageNumber) logged · \(result.totalCheckins) check-ins.")
+            append(log: "Message #\(result.messageNumber) \(earlier == nil ? "logged" : "updated")"
+                   + " · \(result.totalCheckins) check-ins.")
             refreshSetupState()
         } catch {
             errorMessage = "Failed to generate report: \(error.localizedDescription)"
@@ -1094,7 +1110,7 @@ final class NetSession {
     /// missing receiving station is tolerated rather than refused, because
     /// rescuing the check-in list matters more than a complete NTS form.
     @discardableResult
-    func saveUnsavedReports() -> Bool {
+    func saveUnsavedReports(numbering: MessageNumbering = .keep) -> Bool {
         // Re-checked here, not just when the dialog opened: a report
         // already in flight can finish while the quit dialog is up.
         guard hasUnsavedNet else { return true }
@@ -1104,6 +1120,7 @@ final class NetSession {
         let receiver = receivingStation.trimmingCharacters(in: .whitespaces).uppercased()
         let receivingRecord = userDatabase.find(callSign: receiver)?.record
 
+        let earlier = numbering == .keep ? replaceableReport : nil
         do {
             let result = try NetReportBuilder.generate(
                 userCallSign: operatorCallSign,
@@ -1116,7 +1133,8 @@ final class NetSession {
                 outputDirectory: outputDirectory,
                 checkinListDirectory: checkinListDirectoryOverride,
                 netReportsDirectory: netReportsDirectoryOverride,
-                database: database
+                database: database,
+                replacing: earlier
             )
             lastResult = result
             reportedFingerprint = currentFingerprint
@@ -1149,6 +1167,24 @@ final class NetSession {
         return "The net has changed since message #\(last.messageNumber) was saved: it now has \(count). \(traffic)"
     }
 
+    /// Ask whose message number a net already reported should use, for the quit
+    /// and New Net prompts; Close Net asks along with its own question. Nil when
+    /// the operator would rather not save after all.
+    func askNumbering() -> MessageNumbering? {
+        guard let earlier = replaceableReport else { return .new }
+        let alert = NSAlert()
+        alert.messageText = "This net was already reported as message #\(earlier.messageNumber)."
+        alert.informativeText = "Keep that number and update the report, or make this a new message?"
+        alert.addButton(withTitle: "Keep #\(earlier.messageNumber)")
+        alert.addButton(withTitle: "Use New #\(nextMessageNumber)")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:  return .keep
+        case .alertSecondButtonReturn: return .new
+        default:                       return nil
+        }
+    }
+
     /// File ▸ New Net. Clearing a net is as final as quitting, so it asks the
     /// same question first instead of silently discarding the check-ins.
     func startNewNet() {
@@ -1163,7 +1199,7 @@ final class NetSession {
             alert.addButton(withTitle: "Cancel")
             switch alert.runModal() {
             case .alertFirstButtonReturn:
-                guard saveUnsavedReports() else { return }
+                guard let numbering = askNumbering(), saveUnsavedReports(numbering: numbering) else { return }
             case .alertSecondButtonReturn:
                 break
             default:
