@@ -95,7 +95,8 @@ struct ContentView: View {
                 // Only one sheet shows at a time; dismissing means "skip this step".
                 guard newValue == nil else { return }
                 switch activeSheet {
-                case .checkInEditor:  session.dismissEditor()
+                case .checkIns:       session.closeCheckIns()
+                case .editCheckIn:    session.cancelEdit()
                 case .firstRunSetup:  session.completeFirstRunSetup()
                 case .credentials:    session.dismissCredentialsPrompt()
                 case .databaseSetup:  session.skipSetup()
@@ -108,18 +109,20 @@ struct ContentView: View {
                 case .firstRunSetup:      SetupWizardView()
                 case .credentials:        QRZSignInView()
                 case .databaseSetup:      DatabaseSetupView()
-                case .checkInEditor(let target): CheckInEditorView(target: target)
+                case .checkIns(let page): CheckInSheetView(page: page)
+                case .editCheckIn(let batch): EditCheckInView(batch: batch)
                 }
             }
             .sessionAlert(when: true)
         }
     }
 
-    /// An open check-in editor wins: swapping another sheet in would discard
-    /// everything typed into it. Whatever else was asked for (a QRZ sign-in
-    /// from the File menu, say) appears as soon as the editor closes.
+    /// An open check-in window wins: swapping another sheet in would interrupt
+    /// taking check-ins. Whatever else was asked for (a QRZ sign-in from the
+    /// File menu, say) appears as soon as it closes.
     private var activeSheet: ActiveSheet? {
-        if let target = session.editorTarget { return .checkInEditor(target) }
+        if let batch = session.edit { return .editCheckIn(batch) }
+        if let page = session.checkInPage { return .checkIns(page) }
         if session.needsFirstRunSetup { return .firstRunSetup }
         if session.needsCredentials { return .credentials }
         if session.needsDatabaseSetup { return .databaseSetup }
@@ -130,14 +133,17 @@ struct ContentView: View {
         case firstRunSetup
         case credentials
         case databaseSetup
-        case checkInEditor(NetSession.EditorTarget)
+        case checkIns(NetSession.CheckInPage)
+        case editCheckIn(CheckInBatch)
 
         var id: String {
             switch self {
             case .firstRunSetup:          return "firstRunSetup"
             case .credentials:            return "credentials"
             case .databaseSetup:          return "databaseSetup"
-            case .checkInEditor(let t):   return "editor-\(t.id)"
+            // The same for both pages, so turning the page isn't a new sheet.
+            case .checkIns:               return "checkIns"
+            case .editCheckIn:            return "editCheckIn"
             }
         }
     }
@@ -163,479 +169,6 @@ private struct SessionAlert: ViewModifier {
             Button("OK", role: .cancel) { session.errorMessage = nil }
         } message: {
             Text(session.errorMessage ?? "")
-        }
-    }
-}
-
-// MARK: - Check-in editor (secondary window)
-
-/// Add or edit one check-in. Looks the call sign up in the local operator
-/// directory first and only falls back to QRZ when it isn't already known,
-/// filling in name, city, county, and state automatically.
-private struct CheckInEditorView: View {
-    @Environment(NetSession.self) private var session
-    let target: NetSession.EditorTarget
-
-    @State private var callSign = ""
-    @State private var name = ""
-    @State private var nickname = ""
-    @State private var city = ""
-    @State private var county = ""
-    @State private var state = ""
-    @State private var persistentNotes = ""
-    @State private var temporaryNotes = ""
-    @State private var status: NetSession.LookupSource?
-    @State private var isReceivingStation = false
-    @State private var hasAnnouncement = false
-    /// Extra operators checking in from this same station.
-    @State private var additional: [NetSession.AdditionalStation] = []
-    /// The entry the form's details were last filled in from. When its call
-    /// sign is no longer the one in the field, those details belong to someone
-    /// else, and Save resolves the call sign itself.
-    @State private var filledFrom: UserEntry?
-    /// True while a save is running. Saving can wait on QRZ, and a second
-    /// click (or Break) in that time would log the same station twice.
-    @State private var isSaving = false
-    @FocusState private var focus: Field?
-
-    /// Which text field has keyboard focus.
-    private enum Field: Hashable {
-        case primary
-        case line(UUID)
-    }
-
-    private var isEditing: Bool { target.existing != nil }
-    private var normalizedCall: String { callSign.trimmingCharacters(in: .whitespaces).uppercased() }
-    private var canSave: Bool { !normalizedCall.isEmpty && !isSaving }
-
-    /// How many check-ins this window will create, for the Save button's label.
-    private var pendingCount: Int { 1 + additional.filter { !$0.isBlank }.count }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(isEditing ? "Edit Check-in" : "Add Check-in")
-                .font(.title2.bold())
-
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
-                GridRow {
-                    Text("Call sign")
-                    HStack(spacing: 6) {
-                        TextField("K7ABC", text: $callSign)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.body.monospaced())
-                            .frame(width: 130)
-                            .focused($focus, equals: .primary)
-                            .onSubmit { lookUp() }
-                            .onChange(of: normalizedCall) { dropStaleDetails() }
-                        Button("Look Up") { lookUp() }
-                            .disabled(session.isBusy || !canSave)
-                        Button {
-                            refreshFromQRZ()
-                        } label: {
-                            Image(systemName: "arrow.clockwise.icloud")
-                        }
-                        .help("Force a QRZ.com lookup to fill in missing details. "
-                              + "Your nickname and persistent notes are kept.")
-                        .disabled(session.isBusy || !canSave)
-                        if session.isBusy { ProgressView().controlSize(.small) }
-                    }
-                }
-                GridRow {
-                    Text("Name")
-                    TextField("Full name", text: $name).textFieldStyle(.roundedBorder)
-                }
-                GridRow {
-                    Text("Nickname")
-                    TextField("optional", text: $nickname).textFieldStyle(.roundedBorder)
-                }
-                GridRow {
-                    Text("City")
-                    TextField("City", text: $city).textFieldStyle(.roundedBorder)
-                }
-                GridRow {
-                    Text("County")
-                    TextField("County", text: $county).textFieldStyle(.roundedBorder)
-                }
-                GridRow {
-                    Text("State")
-                    TextField("State", text: $state)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 90)
-                }
-                GridRow(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Persistent Notes")
-                        Text("saved").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    TextEditor(text: $persistentNotes)
-                        .font(.body)
-                        .frame(height: 52)
-                        .overlay(RoundedRectangle(cornerRadius: 5)
-                            .stroke(Color.secondary.opacity(0.4)))
-                }
-                GridRow(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Temporary Notes")
-                        Text("this net only").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    TextEditor(text: $temporaryNotes)
-                        .font(.body)
-                        .frame(height: 52)
-                        .overlay(RoundedRectangle(cornerRadius: 5)
-                            .stroke(Color.secondary.opacity(0.4)))
-                }
-            }
-
-            Text("Persistent notes are remembered for this operator at every net. "
-                 + "Temporary notes appear in tonight's log and report only.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // Two operators at one radio is common; each line becomes its own
-            // check-in. Only offered when adding — an edit changes one row.
-            if !isEditing {
-                Divider()
-                additionalStations
-            }
-
-            Toggle("Announcement", isOn: $hasAnnouncement)
-                .help("This station has an announcement or QST to read. "
-                      + "Flagged stations are collected in the Announcements window.")
-
-            Toggle("NTS Receiving Station", isOn: $isReceivingStation)
-                .help("Use this operator as the station receiving the NTS form; "
-                      + "their call sign and nickname fill in the report automatically.")
-
-            if let status {
-                Label {
-                    Text(statusText(status)).font(.caption)
-                } icon: {
-                    Image(systemName: statusIcon(status))
-                        .foregroundStyle(statusColor(status))
-                }
-            }
-
-            Divider()
-
-            HStack {
-                Button("Cancel") { session.dismissEditor() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Break") { saveThenBreak() }
-                    .help("Save this entry (if any), log a net break, and close this window")
-                    .disabled(isSaving || session.isBusy)
-                Spacer()
-                if !isEditing {
-                    Button("Save and Add New") { Task { await save(keepOpen: true) } }
-                        .disabled(!canSave || session.isBusy)
-                }
-                Button(pendingCount > 1 ? "Save \(pendingCount) Check-ins" : "Save") {
-                    Task { await save(keepOpen: false) }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(!canSave || session.isBusy)
-            }
-        }
-        .padding(20)
-        .frame(width: 480)
-        .onAppear {
-            loadExisting()
-            focus = .primary
-        }
-    }
-
-    /// Extra call signs checking in from the same radio as the entry above.
-    private var additionalStations: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Also checking in from this station")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button {
-                    addLine()
-                } label: {
-                    Label("Add Line", systemImage: "plus")
-                }
-                .keyboardShortcut("l", modifiers: .command)
-                .help("Add another call sign checking in with this operator (⌘L)")
-            }
-
-            // Iterate values, not `$additional`: see `lineBinding` for why the
-            // text fields must not hold positional bindings.
-            ForEach(additional) { station in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        TextField("CALL", text: lineBinding(station.id, \.callSign))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.body.monospaced())
-                            .frame(width: 130)
-                            .focused($focus, equals: .line(station.id))
-                            .onSubmit { Task { await lookUpLine(station.id) } }
-                        TextField("nickname (optional)", text: lineBinding(station.id, \.nickname))
-                            .textFieldStyle(.roundedBorder)
-                        Button(role: .destructive) {
-                            removeLine(station.id)
-                        } label: {
-                            Image(systemName: "minus.circle.fill")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Remove this line")
-                    }
-                    lineStatus(station)
-                }
-            }
-
-            if !additional.isEmpty {
-                Text("Each line is saved as its own check-in. Details come from your "
-                     + "directory or QRZ; anything still unknown uses the location above, "
-                     + "since they are at the same radio.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func loadExisting() {
-        guard let existing = target.existing else { return }
-        callSign = existing.callSign
-        name = existing.name
-        nickname = existing.nickname
-        city = existing.city
-        county = existing.county
-        state = existing.state
-        persistentNotes = existing.persistentNotes
-        temporaryNotes = existing.temporaryNotes
-        hasAnnouncement = existing.hasAnnouncement
-        filledFrom = UserEntry(
-            callSign: existing.callSign, name: existing.name, nickname: existing.nickname,
-            city: existing.city, county: existing.county, state: existing.state,
-            persistentNotes: existing.persistentNotes)
-        // Reflect whether this operator is already the NTS receiving station.
-        isReceivingStation = !existing.callSign.isEmpty
-            && existing.callSign.caseInsensitiveCompare(session.receivingStation) == .orderedSame
-    }
-
-    /// Clear the form for the next call sign, keeping the window open.
-    private func resetForm() {
-        callSign = ""
-        name = ""
-        nickname = ""
-        city = ""
-        county = ""
-        state = ""
-        persistentNotes = ""
-        temporaryNotes = ""
-        status = nil
-        filledFrom = nil
-        isReceivingStation = false
-        hasAnnouncement = false
-        // Focus first: a line's text field must not still be first responder
-        // when its row disappears, or ending that edit reads a removed row.
-        focus = .primary
-        additional = []
-    }
-
-    /// Force a QRZ lookup to fill in details missing from the local record.
-    /// Nickname and persistent notes are deliberately left as they are.
-    private func refreshFromQRZ() {
-        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        guard !call.isEmpty else { return }
-        callSign = call
-        Task {
-            let resolved = await session.refreshFromQRZ(callSign: call)
-            guard normalizedCall == call else { return }   // retyped meanwhile
-            status = resolved.source
-            if case .notFound = resolved.source { return }
-            fill(from: resolved.entry)
-        }
-    }
-
-    /// Fill the form from what a lookup found, leaving alone a nickname or notes
-    /// the operator typed. Temporary notes are never pre-filled — they're per-net.
-    private func fill(from entry: UserEntry) {
-        // A nickname or notes still as another call sign filled them in are that
-        // operator's, not something typed for this one.
-        if let filledFrom, filledFrom.callSign != entry.callSign {
-            if nickname == filledFrom.nickname { nickname = "" }
-            if persistentNotes == filledFrom.persistentNotes { persistentNotes = "" }
-        }
-        name = entry.name
-        city = entry.city
-        county = entry.county
-        state = entry.state
-        if nickname.isEmpty { nickname = entry.nickname }
-        if persistentNotes.isEmpty { persistentNotes = entry.persistentNotes }
-        filledFrom = entry
-    }
-
-    /// The call sign was changed after a lookup filled in the form: take out
-    /// whatever that lookup put there, so one operator's details can't be saved
-    /// under another. Not while editing a logged check-in, where the change may
-    /// just be correcting a mistyped call sign.
-    private func dropStaleDetails() {
-        guard !isEditing, let filledFrom, filledFrom.callSign != normalizedCall else { return }
-        if name == filledFrom.name { name = "" }
-        if nickname == filledFrom.nickname { nickname = "" }
-        if city == filledFrom.city { city = "" }
-        if county == filledFrom.county { county = "" }
-        if state == filledFrom.state { state = "" }
-        if persistentNotes == filledFrom.persistentNotes { persistentNotes = "" }
-        self.filledFrom = nil
-        status = nil
-    }
-
-    /// Look up the main call sign, then every extra line — two call signs,
-    /// two lookups.
-    private func lookUp() {
-        Task {
-            await lookUpPrimary()
-            for line in additional { await lookUpLine(line.id) }
-        }
-    }
-
-    private func lookUpPrimary() async {
-        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        guard !call.isEmpty else { return }
-        callSign = call
-        let resolved = await session.resolveStation(callSign: call)
-        // The answer is for the call sign as it was; if it has been retyped
-        // since, filling the form would pin one operator's details on another.
-        guard normalizedCall == call else { return }
-        status = resolved.source
-        if case .notFound = resolved.source { return }
-        fill(from: resolved.entry)
-    }
-
-    /// Look up one extra line. Skips a line already looked up for the call sign
-    /// it holds, and tolerates the line being removed or retyped while the
-    /// lookup was in flight.
-    private func lookUpLine(_ id: UUID) async {
-        guard let line = additional.first(where: { $0.id == id }),
-              !line.isBlank, line.currentLookup == nil else { return }
-        guard let result = await session.lookUp(line) else { return }
-        guard let index = additional.firstIndex(where: { $0.id == id }),
-              additional[index].normalizedCall == result.callSign else { return }
-
-        additional[index].lookup = result
-        additional[index].callSign = result.callSign
-        if additional[index].nickname.isEmpty, let saved = result.entry?.nickname, !saved.isEmpty {
-            additional[index].nickname = saved
-        }
-    }
-
-    /// What a lookup found for one extra line, shown beneath it.
-    @ViewBuilder
-    private func lineStatus(_ station: NetSession.AdditionalStation) -> some View {
-        if let lookup = station.currentLookup {
-            if let entry = lookup.entry {
-                let place = [entry.city, entry.state].filter { !$0.isEmpty }.joined(separator: ", ")
-                Label(place.isEmpty ? entry.name : "\(entry.name) · \(place)",
-                      systemImage: statusIcon(lookup.source))
-                    .font(.caption)
-                    .foregroundStyle(statusColor(lookup.source))
-            } else {
-                Label("Not found — will use this station's location",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        } else if !station.isBlank {
-            Text("Press Return or Look Up to check this call sign")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: Extra lines
-
-    private func addLine() {
-        let line = NetSession.AdditionalStation()
-        additional.append(line)
-        focus = .line(line.id)
-    }
-
-    private func removeLine(_ id: UUID) {
-        // Release focus before the row goes, for the same reason as resetForm.
-        if focus == .line(id) { focus = .primary }
-        additional.removeAll { $0.id == id }
-    }
-
-    /// Bindings that find their line by id rather than by position. SwiftUI's
-    /// `ForEach($array)` hands each text field a binding to `array[index]`;
-    /// when a row is removed while its field still has focus, the field's
-    /// end-of-editing read hits that stale index and traps. Looking the line up
-    /// by id instead — and tolerating its absence — cannot go out of range.
-    private func lineBinding(_ id: UUID,
-                             _ field: WritableKeyPath<NetSession.AdditionalStation, String>)
-        -> Binding<String> {
-        Binding(
-            get: { additional.first(where: { $0.id == id })?[keyPath: field] ?? "" },
-            set: { newValue in
-                guard let index = additional.firstIndex(where: { $0.id == id }) else { return }
-                additional[index][keyPath: field] = newValue
-                additional[index].dropStaleLookup()
-            })
-    }
-
-    /// Save the entry. With `keepOpen`, clear the form for the next call sign
-    /// instead of closing the window. Async because any additional call signs
-    /// may each need a lookup.
-    @discardableResult
-    private func save(keepOpen: Bool) async -> Bool {
-        guard !isSaving else { return false }
-        isSaving = true
-        defer { isSaving = false }
-        let saved = await session.saveCheckIns(
-            id: target.existing?.id,
-            callSign: callSign, name: name, nickname: nickname,
-            city: city, county: county, state: state,
-            persistentNotes: persistentNotes, temporaryNotes: temporaryNotes,
-            hasAnnouncement: hasAnnouncement,
-            isReceivingStation: isReceivingStation,
-            additional: additional,
-            filledFrom: filledFrom,
-            keepEditorOpen: keepOpen)
-        if saved && keepOpen { resetForm() }
-        return saved
-    }
-
-    /// Save whatever has been entered (so nothing is lost), then log the break
-    /// and close the window.
-    private func saveThenBreak() {
-        guard !isSaving else { return }
-        Task {
-            if canSave {
-                // Keep the window open through the save so a failure doesn't
-                // close it and discard the entry.
-                guard await save(keepOpen: true) else { return }
-            }
-            session.logBreakFromEditor()
-        }
-    }
-
-    private func statusText(_ source: NetSession.LookupSource) -> String {
-        switch source {
-        case .localDirectory: return "Filled in from your local operator directory."
-        case .qrz:            return "Looked up on QRZ.com and saved to your local directory."
-        case .notFound(let m): return m
-        }
-    }
-
-    private func statusIcon(_ source: NetSession.LookupSource) -> String {
-        switch source {
-        case .localDirectory: return "internaldrive.fill"
-        case .qrz:            return "antenna.radiowaves.left.and.right"
-        case .notFound:       return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private func statusColor(_ source: NetSession.LookupSource) -> Color {
-        switch source {
-        case .localDirectory: return .green
-        case .qrz:            return .blue
-        case .notFound:       return .orange
         }
     }
 }
@@ -901,7 +434,7 @@ private struct CheckInEntry: View {
 
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Add Check-in").font(.system(size: size + 1, weight: .semibold))
+                Text("Add Check-ins").font(.system(size: size + 1, weight: .semibold))
                 Spacer()
                 FontSizeControl(box: .checkInEntry)
             }
@@ -909,19 +442,22 @@ private struct CheckInEntry: View {
                 Button {
                     session.presentAddCheckIn()
                 } label: {
-                    Label("Add Check-in…", systemImage: "plus.circle.fill")
+                    let waiting = session.batch.waitingCount
+                    Label(waiting > 0 ? "Add Check-ins… (\(waiting) waiting)" : "Add Check-ins…",
+                          systemImage: "plus.circle.fill")
                         .font(.system(size: size))
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("k", modifiers: .command)
 
-                Button("Log Break") { session.logBreak() }
+                Button("Break") { session.takeBreak() }
                     .font(.system(size: size))
+                    .help("Review and submit anyone waiting, then log the break")
                 Spacer()
                 AnnouncementsButton(size: size)
             }
-            Text("Opens a window to enter the call sign, nickname, and notes. "
-                 + "City, county, and state fill in automatically.")
+            Text("Opens a spreadsheet: type each call sign and the rest fills in. "
+                 + "Break shows everyone taken down, to recognize and then submit.")
                 .font(.system(size: max(size - 2, 8)))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1004,8 +540,7 @@ private struct CheckInTable: View {
                 TableColumn("City", value: \.city)
                 TableColumn("County", value: \.county)
                 TableColumn("State", value: \.state).width(min: 44, ideal: 50)
-                TableColumn("Notes", value: \.persistentNotes)
-                TableColumn("Tonight", value: \.temporaryNotes)
+                TableColumn("Notes", value: \.notes)
             }
             .font(.system(size: size))
             .frame(minHeight: 280)
@@ -1020,7 +555,7 @@ private struct CheckInTable: View {
                         pendingDeletion = ids
                     }
                 } else {
-                    Button("Add Check-in…") { session.presentAddCheckIn() }
+                    Button("Add Check-ins…") { session.presentAddCheckIn() }
                 }
             } primaryAction: { ids in
                 // Double-click opens the editor.

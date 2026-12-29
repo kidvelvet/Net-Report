@@ -412,7 +412,7 @@ struct UserDatabaseTests {
     /// cells) must not wipe what was entered locally.
     @Test func csvImportKeepsFieldsTheFileLeavesBlank() throws {
         let db = try newDB()
-        try db.save(UserEntry(record: theodore, nickname: "Ted", persistentNotes: "Net liaison"))
+        try db.save(UserEntry(record: theodore, nickname: "Ted", notes: "Net liaison"))
 
         let csv = """
         call_sign,name,city,county
@@ -428,7 +428,7 @@ struct UserDatabaseTests {
         #expect(ted.county == "Marion")            // a blank cell keeps the old one
         #expect(ted.state == "OR")                 // so does a missing column
         #expect(ted.nickname == "Ted")
-        #expect(ted.persistentNotes == "Net liaison")
+        #expect(ted.notes == "Net liaison")
         #expect(db.find(callSign: "K7NEW")?.county == "Deschutes")
     }
 
@@ -439,21 +439,19 @@ struct UserDatabaseTests {
         #expect(UserEntry(record: theodore).hasStationDetails)
     }
 
-    /// A form saved without Look Up keeps what the directory knows for every
-    /// field left blank, and keeps every field the operator did type.
-    @Test func fillingBlanksKeepsTypedValuesAndKnownOnes() {
-        let known = UserEntry(record: theodore, nickname: "Ted", persistentNotes: "Net liaison")
-        let typed = UserEntry(callSign: "W1AW", name: "", nickname: "Teddy", city: "Keizer")
-        let merged = typed.fillingBlanks(from: known)
-        #expect(merged.name == "Theodore Marks")
-        #expect(merged.firstName == "Theodore")
-        #expect(merged.lastName == "Marks")
-        #expect(merged.nickname == "Teddy")
-        #expect(merged.city == "Keizer")
-        #expect(merged.county == "Marion")
-        #expect(merged.street == "5 Rd")
-        #expect(merged.persistentNotes == "Net liaison")
-        #expect(typed.fillingBlanks(from: nil) == typed)
+    /// Hand-made and CSV entries may only have the name as a whole. The last
+    /// word is the surname, so a middle initial stays with the given name.
+    @Test func nameSplitsForEntriesWithoutSeparateParts() {
+        func split(_ name: String, _ first: String = "", _ last: String = "") -> [String] {
+            let parts = UserEntry(callSign: "K7A", name: name, firstName: first, lastName: last).splitName
+            return [parts.first, parts.last]
+        }
+        #expect(split("Theodore K Marks") == ["Theodore K", "Marks"])
+        #expect(split("Theodore") == ["Theodore", ""])
+        #expect(split("") == ["", ""])
+        #expect(split("Whole Name", "Theodore", "Marks") == ["Theodore", "Marks"])
+        #expect(String.fullName("Theodore", "Marks") == "Theodore Marks")
+        #expect(String.fullName(" ", "Marks ") == "Marks")
     }
 
     @Test func startsEmptyAndFindsNothing() throws {
@@ -464,13 +462,13 @@ struct UserDatabaseTests {
 
     @Test func savesAndFindsCaseInsensitively() throws {
         let db = try newDB()
-        try db.save(UserEntry(record: theodore, nickname: "Ted", persistentNotes: "Net liaison"))
+        try db.save(UserEntry(record: theodore, nickname: "Ted", notes: "Net liaison"))
 
         let found = try #require(db.find(callSign: "w1aw"))
         #expect(found.callSign == "W1AW")
         #expect(found.name == "Theodore Marks")
         #expect(found.nickname == "Ted")
-        #expect(found.persistentNotes == "Net liaison")
+        #expect(found.notes == "Net liaison")
         #expect(found.city == "Salem")
         #expect(found.state == "OR")
         #expect(db.count() == 1)
@@ -479,7 +477,7 @@ struct UserDatabaseTests {
     /// A later QRZ refresh must not wipe the nickname/notes the operator typed.
     @Test func directoryRefreshPreservesNicknameAndNotes() throws {
         let db = try newDB()
-        try db.save(UserEntry(record: theodore, nickname: "Ted", persistentNotes: "Prefers 2m"))
+        try db.save(UserEntry(record: theodore, nickname: "Ted", notes: "Prefers 2m"))
 
         var moved = theodore
         moved.city = "Eugene"
@@ -490,37 +488,17 @@ struct UserDatabaseTests {
         #expect(found.city == "Eugene")        // address updated
         #expect(found.county == "Lane")
         #expect(found.nickname == "Ted")      // local additions kept
-        #expect(found.persistentNotes == "Prefers 2m")
+        #expect(found.notes == "Prefers 2m")
     }
 
     /// A full save (the editor's Save) *does* apply cleared fields.
     @Test func explicitSaveOverwritesNickname() throws {
         let db = try newDB()
-        try db.save(UserEntry(record: theodore, nickname: "Ted", persistentNotes: "x"))
-        try db.save(UserEntry(record: theodore, nickname: "", persistentNotes: ""))
+        try db.save(UserEntry(record: theodore, nickname: "Ted", notes: "x"))
+        try db.save(UserEntry(record: theodore, nickname: "", notes: ""))
         let found = try #require(db.find(callSign: "W1AW"))
         #expect(found.nickname == "")
-        #expect(found.persistentNotes == "")
-    }
-
-    /// Temporary ("tonight") notes live only on the CheckIn — the directory has
-    /// no place to put them, so they can never leak into the database.
-    @Test func temporaryNotesAreNotPersisted() throws {
-        let db = try newDB()
-        let checkIn = CheckIn(record: theodore, nickname: "Ted",
-                              persistentNotes: "Prefers 2m",
-                              temporaryNotes: "Has traffic tonight")
-        // The app stores only what UserEntry carries.
-        try db.save(UserEntry(record: theodore, nickname: checkIn.nickname,
-                              persistentNotes: checkIn.persistentNotes))
-
-        let found = try #require(db.find(callSign: "W1AW"))
-        #expect(found.persistentNotes == "Prefers 2m")
-        // Reloading a later net starts with no temporary notes.
-        let reloaded = CheckIn(record: found.record, nickname: found.nickname,
-                               persistentNotes: found.persistentNotes)
-        #expect(reloaded.temporaryNotes == "")
-        #expect(reloaded.persistentNotes == "Prefers 2m")
+        #expect(found.notes == "")
     }
 
     @Test func importsOperatorCSVByHeaderName() throws {
@@ -539,7 +517,7 @@ struct UserDatabaseTests {
         #expect(ted.name == "Theodore Marks")
         #expect(ted.nickname == "Ted")
         #expect(ted.county == "Marion")
-        #expect(ted.persistentNotes == "NTS liaison")
+        #expect(ted.notes == "NTS liaison")
         // Name gets split so nickname substitution works on imported rows.
         #expect(ted.firstName == "Theodore")
         #expect(ted.lastName == "Marks")
@@ -590,7 +568,7 @@ struct UserDatabaseTests {
     /// persistent notes intact.
     @Test func restoresDirectoryFromBackup() throws {
         let db = try newDB()
-        try db.save(UserEntry(record: theodore, nickname: "Ted", persistentNotes: "NTS liaison"))
+        try db.save(UserEntry(record: theodore, nickname: "Ted", notes: "NTS liaison"))
         let backupURL = tempDir().appendingPathComponent("users-backup.sqlite")
         try db.backup(to: backupURL)
 
@@ -600,7 +578,7 @@ struct UserDatabaseTests {
         try db.restore(from: backupURL)
         let found = try #require(db.find(callSign: "W1AW"))
         #expect(found.nickname == "Ted")
-        #expect(found.persistentNotes == "NTS liaison")
+        #expect(found.notes == "NTS liaison")
         #expect(found.lastName == "Marks")
     }
 
@@ -618,7 +596,7 @@ struct UserDatabaseTests {
         let db = try newDB()
         // A sparse local record: nickname + notes, but no address details.
         try db.save(UserEntry(callSign: "W1AW", name: "Theodore Marks",
-                              nickname: "Ted", persistentNotes: "NTS liaison"))
+                              nickname: "Ted", notes: "NTS liaison"))
         var found = try #require(db.find(callSign: "W1AW"))
         #expect(found.city.isEmpty)
         #expect(found.county.isEmpty)
@@ -633,7 +611,7 @@ struct UserDatabaseTests {
         #expect(found.firstName == "Theodore")      // enables nickname substitution
         #expect(found.lastName == "Marks")
         #expect(found.nickname == "Ted")         // preserved
-        #expect(found.persistentNotes == "NTS liaison")
+        #expect(found.notes == "NTS liaison")
     }
 
     @Test func entryRoundTripsToHamRecord() throws {
@@ -783,41 +761,25 @@ struct FilenameTests {
 @Suite("Check-in rows")
 struct CheckInRowTests {
     private let full = CheckIn(
-        callSign: "K7ABC", name: "Ann Baker", nickname: "Annie",
-        city: "Bend", county: "Deschutes", state: "OR",
-        persistentNotes: "Prefers 2m", temporaryNotes: "Has traffic for Salem")
+        callSign: "K7ABC", firstName: "Ann", lastName: "Baker", nickname: "Annie",
+        city: "Bend", county: "Deschutes", state: "OR", notes: "Prefers 2m")
 
-    @Test func tableRowCombinesBothNotes() {
-        #expect(full.tableRow == ["K7ABC", "Ann Baker", "Annie", "Bend", "Deschutes",
-                                  "Prefers 2m; Has traffic for Salem"])
+    @Test func tableRowHasNameAndNotes() {
+        #expect(full.tableRow == ["K7ABC", "Ann Baker", "Annie", "Bend", "Deschutes", "Prefers 2m"])
     }
 
-    @Test func combinedNotesSkipsEmptyHalves() {
-        var onlyPersistent = full; onlyPersistent.temporaryNotes = ""
-        #expect(onlyPersistent.combinedNotes == "Prefers 2m")
-
-        var onlyTemporary = full; onlyTemporary.persistentNotes = ""
-        #expect(onlyTemporary.combinedNotes == "Has traffic for Salem")
-
-        var neither = full; neither.persistentNotes = ""; neither.temporaryNotes = ""
-        #expect(neither.combinedNotes == "")
-        #expect(neither.tableRow.last == "")
-    }
-
-    @Test func logLineLabelsBothKindsOfNote() {
+    @Test func logLineHasEverythingNetControlReadsOut() {
         let line = full.logLine
         #expect(line.contains("K7ABC — Ann Baker"))
         #expect(line.contains("(Annie)"))
         #expect(line.contains("Bend, Deschutes"))
         #expect(line.contains("Notes: Prefers 2m"))
-        #expect(line.contains("Tonight: Has traffic for Salem"))
     }
 
     @Test func logLineOmitsEmptyNotes() {
-        let c = CheckIn(callSign: "K7ABC", name: "Ann Baker",
+        let c = CheckIn(callSign: "K7ABC", firstName: "Ann", lastName: "Baker",
                         city: "Bend", county: "Deschutes")
         #expect(!c.logLine.contains("Notes:"))
-        #expect(!c.logLine.contains("Tonight:"))
         #expect(!c.logLine.contains("("))
         #expect(!c.logLine.contains("ANNOUNCEMENT"))
     }
@@ -848,10 +810,10 @@ struct CheckInRowTests {
         var flagged = full
         flagged.hasAnnouncement = true
         let entry = UserEntry(callSign: flagged.callSign, name: flagged.name,
-                              nickname: flagged.nickname,
-                              persistentNotes: flagged.persistentNotes)
-        let rebuilt = CheckIn(record: entry.record, nickname: entry.nickname,
-                              persistentNotes: entry.persistentNotes)
+                              nickname: flagged.nickname, notes: flagged.notes)
+        let rebuilt = CheckIn(entry: entry)
+        #expect(rebuilt.name == flagged.name)
+        #expect(rebuilt.notes == flagged.notes)
         #expect(rebuilt.hasAnnouncement == false)
         #expect(rebuilt.announcementCompleted == false)
     }
@@ -872,11 +834,11 @@ struct CheckInRowTests {
 @Suite("Report generation")
 struct ReportGenerationTests {
     private let checkIns = [
-        CheckIn(callSign: "W7SKW", name: "Operator Name", nickname: "Op",
-                city: "Portland", county: "Multnomah", state: "OR", persistentNotes: "Net control"),
-        CheckIn(callSign: "K7ABC", name: "Some Very Long Name That Wraps",
+        CheckIn(callSign: "W7SKW", firstName: "Operator", lastName: "Name", nickname: "Op",
+                city: "Portland", county: "Multnomah", state: "OR", notes: "Net control"),
+        CheckIn(callSign: "K7ABC", firstName: "Some Very Long Name", lastName: "That Wraps",
                 city: "Beaverton", county: "Washington", state: "OR",
-                persistentNotes: "Checking in mobile", temporaryNotes: "has traffic for the Salem area"),
+                notes: "Checking in mobile; has traffic for the Salem area"),
     ]
 
     private func date(_ s: Int) -> Date {
@@ -1001,83 +963,6 @@ struct ReportGenerationTests {
     }
 }
 
-@Suite("Stations sharing one radio")
-struct SharedStationTests {
-    private let host = (city: "Portland", county: "Multnomah", state: "OR")
-
-    private func sharing(_ call: String, record: HamRecord?,
-                         nickname: String = "", notes: String = "") -> CheckIn {
-        CheckIn.sharingStation(callSign: call, record: record, nickname: nickname,
-                               persistentNotes: notes,
-                               fallbackCity: host.city, fallbackCounty: host.county,
-                               fallbackState: host.state)
-    }
-
-    @Test func knownOperatorKeepsTheirOwnDetails() {
-        let record = HamRecord(callSign: "K7ABC", name: "Ann Baker",
-                               firstName: "Ann", lastName: "Baker", street: "2 Rd",
-                               city: "Bend", county: "Deschutes", state: "OR")
-        let checkIn = sharing("k7abc", record: record, nickname: "Annie", notes: "Prefers 2m")
-
-        #expect(checkIn.callSign == "K7ABC")        // normalised
-        #expect(checkIn.name == "Ann Baker")
-        #expect(checkIn.nickname == "Annie")
-        #expect(checkIn.city == "Bend")             // their own, not the host's
-        #expect(checkIn.county == "Deschutes")
-        #expect(checkIn.persistentNotes == "Prefers 2m")
-    }
-
-    /// The point of the feature: an unknown second operator is at the host's
-    /// radio, so the host's location is the right answer.
-    @Test func unknownOperatorInheritsTheHostLocation() {
-        let checkIn = sharing("N7XYZ", record: nil, nickname: "Bob")
-
-        #expect(checkIn.callSign == "N7XYZ")
-        #expect(checkIn.name == "Unknown")
-        #expect(checkIn.nickname == "Bob")
-        #expect(checkIn.city == "Portland")
-        #expect(checkIn.county == "Multnomah")
-        #expect(checkIn.state == "OR")
-    }
-
-    /// QRZ writes the literal "Unknown" into fields it has no value for. That
-    /// must not beat the host's real location.
-    @Test func placeholderFieldsDoNotBeatTheHostLocation() {
-        let sparse = HamRecord(callSign: "N7XYZ", name: "Unknown", street: "Unknown",
-                               city: "Unknown", county: "unknown", state: "  ")
-        let checkIn = sharing("N7XYZ", record: sparse)
-
-        #expect(checkIn.name == "Unknown")          // nothing better to show
-        #expect(checkIn.city == "Portland")         // not "Unknown"
-        #expect(checkIn.county == "Multnomah")      // case-insensitive
-        #expect(checkIn.state == "OR")              // whitespace-only counts as absent
-    }
-
-    /// A partially known operator takes what QRZ had and fills the rest.
-    @Test func partialRecordMixesKnownAndInherited() {
-        let partial = HamRecord(callSign: "K7DEF", name: "Dee Fox",
-                                street: "", city: "Salem", county: "Unknown", state: "")
-        let checkIn = sharing("K7DEF", record: partial)
-
-        #expect(checkIn.name == "Dee Fox")
-        #expect(checkIn.city == "Salem")            // known
-        #expect(checkIn.county == "Multnomah")      // inherited
-        #expect(checkIn.state == "OR")              // inherited
-    }
-
-    /// Everything the batch produces still flows into the report and the log.
-    @Test func sharedStationAppearsInReportAndLog() {
-        let checkIn = sharing("N7XYZ", record: nil, nickname: "Bob")
-        #expect(checkIn.tableRow == ["N7XYZ", "Unknown", "Bob", "Portland", "Multnomah", ""])
-        #expect(checkIn.logLine.contains("N7XYZ"))
-        #expect(checkIn.logLine.contains("(Bob)"))
-        #expect(checkIn.logLine.contains("Portland, Multnomah"))
-        // Per-net flags are not inherited from the host.
-        #expect(checkIn.hasAnnouncement == false)
-        #expect(checkIn.temporaryNotes.isEmpty)
-    }
-}
-
 @Suite("PDF text wrapping")
 struct WrapTests {
     /// The wrapping algorithm exactly as it was before the single-measurement
@@ -1142,7 +1027,7 @@ struct WrapTests {
 @Suite("Unknown stations")
 struct UnknownStationTests {
     @Test func logLineNamesAnUnknownStation() {
-        let c = CheckIn(callSign: "ZZ2TST", name: "", city: "", county: "")
+        let c = CheckIn(callSign: "ZZ2TST", firstName: "", lastName: "", city: "", county: "")
         #expect(c.logLine == "ZZ2TST — Unknown")
     }
 }

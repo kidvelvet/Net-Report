@@ -13,29 +13,30 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
 - **Receiving-station nickname** — the operator receiving the NTS form can be
   shown by a familiar name: W1AW "Theodore Marks" with nickname `Ted` prints as
   **"Ted Marks"** on the radiogram.
-- **Net check-in log** — the operator is seeded as the first check-in. **Add
-  Check-in…** opens a dedicated window for the call sign, nickname, and notes,
-  auto-filling name, city, county, and state. When two people check in from one
-  radio, extra call sign lines in that same window log each of them as its own
-  check-in. It stays open across entries when
-  you use **Save and Add New**, so a whole net can be logged without returning to
-  the main window. **Right-click any row** in the check-in list to **Edit** (fix a
-  mistyped call sign) or **Delete** it; double-click also opens the editor.
-- **Persistent and temporary notes** — each check-in carries two note fields:
-  **Persistent Notes** are saved to the operator directory and pre-fill at every
-  future net, while **Temporary Notes** apply to tonight only and are never
-  written to the database. Both appear in the **Activity log** (what net control
-  reads from during the net, labelled `Notes:` and `Tonight:`), in the check-in
-  table as separate *Notes* and *Tonight* columns, and combined into the **Notes
-  column of the check-in list PDF**.
-- **NTS Receiving Station checkbox** — tick it on any check-in and that operator
+- **Check-in spreadsheet** — **Add Check-ins…** (⌘K) opens a grid with a row per
+  station: NTS and Announcement checkboxes, then call sign, first name, nickname,
+  last name, city, county, state, and notes. Typing a call sign fills in the rest
+  of its row, at once from your directory, or from QRZ when you pause. Anything
+  you type yourself is left alone.
+- **Break summary** — **Break** (⌘B) turns to a second page showing everyone taken
+  down since the last one, in larger type, so net control can recognize them.
+  Click anything to correct it; changing a call sign fills in the right operator.
+  **Submit** (⌘↩) adds them to the net and logs the break. Nobody joins the net
+  before that, and closing the window keeps what was typed.
+- **Corrections** — the operator is seeded as the first check-in. **Right-click
+  any row** in the check-in list to **Edit** it in the same cells, or **Delete**
+  it; double-click also opens it.
+- **Notes** — one notes field per station. It is saved in the operator directory
+  and filled in again next time, and appears in the **Activity log**, the check-in
+  table, the Announcements window, and the **check-in list PDF**.
+- **NTS checkbox** — tick it on any check-in and that operator (only one can be)
   becomes the station receiving the NTS form; their call sign and nickname fill
   the report automatically.
-- **Nothing is lost on quit** — quitting with check-ins logged but no report
-  generated offers **Save Reports & Quit**, which writes both PDFs first. The
+- **Nothing is lost on quit** — quitting with check-ins that aren't in a report
+  yet, submitted or not, offers **Save Reports & Quit**, which writes both PDFs first. The
   check-in list lives only in memory until a report is generated, so this is the
   one place work could otherwise disappear.
-- **Announcements** — tick **Announcement** in the add/edit window to flag a
+- **Announcements** — tick **Announcement** on a row to flag a
   station with an announcement or QST. Flagged rows get a 📣 marker in the
   check-in table and a `★ ANNOUNCEMENT` marker in the activity log, and
   **File ▸ Announcements** (⇧⌘A) opens a window collecting every flagged station
@@ -43,13 +44,13 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
   tick it once you've read it on the air and the entry dims and strikes through,
   the header shows "*n* of *m* read", and the button badge counts down to zero.
 - **Force a QRZ refresh** — when a locally-cached record is missing details, the
-  ↻ button beside the call sign forces a fresh QRZ lookup and fills the gaps.
-  Your **nickname and persistent notes are never overwritten**.
+  cloud button at the end of its row forces a fresh QRZ lookup and fills the gaps.
+  Your **nickname and notes are never overwritten**.
 - **Database manager** — **Edit ▸ Edit Databases…** (⇧⌘D) opens a window to browse
   and edit the operator directory, review the report log, and back up or erase
   either database. The Edit menu also has **Report Database** and **Operator
   Directory** submenus with *Edit / Back Up / Erase* for each.
-- **Local operator directory** — every station you look up is remembered in its
+- **Local operator directory** — every station you submit is remembered in its
   own `users.sqlite` database. Later check-ins are filled in from that local
   directory, and **QRZ is only queried for stations not already known**. Nicknames
   and notes you add are kept there and reused automatically. This database is
@@ -148,6 +149,8 @@ Net Report/
 │     ├─ FontSettings.swift     Per-box UI font sizes (persisted)
 │     ├─ KeychainStore.swift    QRZ credentials in the macOS Keychain
 │     ├─ NetSession.swift       @Observable workflow model
+│     ├─ CheckInBatch.swift     The spreadsheet's rows and their autofill
+│     ├─ CheckInSheetView.swift  Spreadsheet, Break summary, and Edit windows
 │     ├─ ContentView.swift      Operator bar, check-in table, report panel, log
 │     ├─ SetupWizardView.swift  First-run setup (QRZ, location, import)
 │     ├─ AnnouncementsView.swift  Announcements / QST window
@@ -285,26 +288,18 @@ After that:
 
 1. Enter your call sign and **Start Net** — you are looked up and added as the
    first check-in.
-2. Click **Add Check-in…** (⌘K) to open the entry window. Type the call sign and
-   press Return (or click **Look Up**) — the local directory answers instantly,
-   otherwise QRZ is queried once and the result is cached. Add a nickname,
-   persistent notes (remembered) and temporary notes (tonight only), tick
-   **NTS Receiving Station** if this operator will receive the form.
-
-   If more than one person is checking in from that same radio, click
-   **Add Line** under *Also checking in from this station* and enter each extra
-   call sign (with an optional nickname). Each line becomes its own check-in,
-   looked up the same way; anything still unknown inherits the location above,
-   since they are at the same set. Then:
-   - **Save and Add New** — records it and clears the form for the next station,
-     keeping the window open (cursor returns to the call sign field).
-   - **Save** — records it and closes the window. The button shows how many
-     check-ins it will create when extra lines are filled in.
-   - **Break** — saves whatever is entered, logs a net break, and closes.
+2. Click **Add Check-ins…** (⌘K) and type each call sign as you hear it. The rest
+   of the row fills in; change or add anything, including a nickname and notes.
+   Tab moves across, Return goes to the next call sign, and the arrow keys move
+   up and down. The mark beside a call sign shows where its details came from:
+   your directory, QRZ, or nowhere (type them in).
+3. Press **Break** (⌘B) to see everyone you have taken down, recognize them, and
+   correct anything by clicking it. **Submit** adds them to the net and logs the
+   break. Go back to step 2 for the next round.
 
    Right-click a row in the check-in list to **Edit** or **Delete** it (deleting
    asks "Delete &lt;call sign&gt;?" first).
-3. Enter the **receiving station**, an optional **nickname** for that operator,
+4. Enter the **receiving station**, an optional **nickname** for that operator,
    and the **traffic message** count, then
    **Generate Report**. Both PDFs are written and the report is logged to the
    database; use **Open Check-in List** / **Open Net Report** / **Reveal Folder**.

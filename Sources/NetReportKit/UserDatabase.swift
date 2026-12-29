@@ -20,10 +20,7 @@ import Foundation
 import SQLite3
 
 /// A known operator in the local directory: everything QRZ told us, plus the
-/// operator's own additions (nickname and persistent notes).
-///
-/// Only *persistent* notes live here. A check-in's temporary notes apply to one
-/// net and are never written to the database.
+/// operator's own additions (nickname and notes).
 public struct UserEntry: Sendable, Equatable, Identifiable {
     public var callSign: String
     public var name: String
@@ -34,7 +31,7 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
     public var city: String
     public var county: String
     public var state: String
-    public var persistentNotes: String
+    public var notes: String
     public var updatedAt: String
 
     public var id: String { callSign }
@@ -49,7 +46,7 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
         city: String = "",
         county: String = "",
         state: String = "",
-        persistentNotes: String = "",
+        notes: String = "",
         updatedAt: String = ""
     ) {
         self.callSign = callSign
@@ -61,7 +58,7 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
         self.city = city
         self.county = county
         self.state = state
-        self.persistentNotes = persistentNotes
+        self.notes = notes
         self.updatedAt = updatedAt
     }
 
@@ -72,42 +69,10 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
         [name, city, county, state].contains { $0.meaningful != nil }
     }
 
-    /// This entry with every blank field filled from `known`. Used when a form
-    /// is saved without being looked up first, so fields the operator never
-    /// saw are kept rather than overwritten with blanks.
-    public func fillingBlanks(from known: UserEntry?) -> UserEntry {
-        guard let known else { return self }
-        func pick(_ mine: String, _ theirs: String) -> String {
-            mine.meaningful == nil && theirs.meaningful != nil ? theirs : mine
-        }
-        var merged = self
-        merged.name = pick(name, known.name)
-        merged.nickname = pick(nickname, known.nickname)
-        merged.street = pick(street, known.street)
-        merged.city = pick(city, known.city)
-        merged.county = pick(county, known.county)
-        merged.state = pick(state, known.state)
-        merged.persistentNotes = pick(persistentNotes, known.persistentNotes)
-        if merged.name == known.name {
-            merged.firstName = known.firstName
-            merged.lastName = known.lastName
-        }
-        return merged
-    }
-
-    /// This entry with every field that merely repeats `other` blanked. When a
-    /// call sign is changed after a form was filled in, whatever still matches
-    /// the first operator's details is theirs, not the new operator's.
-    public func removingValues(copiedFrom other: UserEntry) -> UserEntry {
-        func keep(_ mine: String, _ theirs: String) -> String { mine == theirs ? "" : mine }
-        var own = self
-        own.name = keep(name, other.name)
-        own.nickname = keep(nickname, other.nickname)
-        own.city = keep(city, other.city)
-        own.county = keep(county, other.county)
-        own.state = keep(state, other.state)
-        own.persistentNotes = keep(persistentNotes, other.persistentNotes)
-        return own
+    /// The name in two parts. Entries made by hand or from a CSV may only have
+    /// it as a whole.
+    public var splitName: (first: String, last: String) {
+        firstName.isEmpty && lastName.isEmpty ? name.splitIntoNames : (firstName, lastName)
     }
 
     /// The directory entry as a station record, for the report/NTS code paths.
@@ -125,7 +90,7 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
     }
 
     /// Build an entry from a QRZ lookup, carrying local nickname/notes.
-    public init(record: HamRecord, nickname: String = "", persistentNotes: String = "") {
+    public init(record: HamRecord, nickname: String = "", notes: String = "") {
         self.init(
             callSign: record.callSign,
             name: record.name,
@@ -136,7 +101,7 @@ public struct UserEntry: Sendable, Equatable, Identifiable {
             city: record.city,
             county: record.county,
             state: record.state,
-            persistentNotes: persistentNotes
+            notes: notes
         )
     }
 }
@@ -166,8 +131,6 @@ public final class UserDatabase: SQLiteStore {
                 city       TEXT NOT NULL DEFAULT '',
                 county     TEXT NOT NULL DEFAULT '',
                 state      TEXT NOT NULL DEFAULT '',
-                -- Persistent notes only. A check-in's temporary ("tonight")
-                -- notes are deliberately never stored.
                 notes      TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT ''
             );
@@ -223,7 +186,7 @@ public final class UserDatabase: SQLiteStore {
             city: columnText(stmt, 6),
             county: columnText(stmt, 7),
             state: columnText(stmt, 8),
-            persistentNotes: columnText(stmt, 9),
+            notes: columnText(stmt, 9),
             updatedAt: columnText(stmt, 10)
         )
     }
@@ -291,7 +254,7 @@ public final class UserDatabase: SQLiteStore {
         bindText(stmt, 7, entry.city)
         bindText(stmt, 8, entry.county)
         bindText(stmt, 9, entry.state)
-        bindText(stmt, 10, entry.persistentNotes)
+        bindText(stmt, 10, entry.notes)
         bindText(stmt, 11, stamp)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
     }
@@ -389,9 +352,7 @@ public final class UserDatabase: SQLiteStore {
                     name = "\(first) \(last)".trimmingCharacters(in: .whitespaces)
                 } else if first.isEmpty && last.isEmpty {
                     // Split "Theodore Marks" so nickname substitution still works.
-                    let parts = name.split(separator: " ", maxSplits: 1).map(String.init)
-                    first = parts.first ?? ""
-                    last = parts.count > 1 ? parts[1] : ""
+                    (first, last) = name.splitIntoNames
                 }
 
                 try bindAndStep(stmt, UserEntry(
@@ -404,7 +365,7 @@ public final class UserDatabase: SQLiteStore {
                     city: value(cityIdx, fields),
                     county: value(countyIdx, fields),
                     state: value(stateIdx, fields),
-                    persistentNotes: value(notesIdx, fields)
+                    notes: value(notesIdx, fields)
                 ), stamp: stamp)
                 imported += 1
             }

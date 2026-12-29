@@ -78,17 +78,16 @@ public struct HamRecord: Sendable, Equatable, Identifiable {
 public struct CheckIn: Sendable, Equatable, Identifiable {
     public let id: UUID
     public var callSign: String
-    public var name: String
+    public var firstName: String
+    public var lastName: String
     public var nickname: String
     public var city: String
     public var county: String
     public var state: String
-    /// Notes kept in the operator directory and reused at every net.
-    public var persistentNotes: String
-    /// Notes that apply to tonight's net only — never written to the database.
-    public var temporaryNotes: String
-    /// This station has an announcement or QST to read during the net. Like
-    /// temporary notes, this applies to one net and is not stored.
+    /// Kept with the operator in the directory, and filled in again next time.
+    public var notes: String
+    /// This station has an announcement or QST to read during the net. Applies
+    /// to one net and is not stored.
     public var hasAnnouncement: Bool
     /// The announcement has been read on the air. Ticked off during the net.
     public var announcementCompleted: Bool
@@ -96,82 +95,39 @@ public struct CheckIn: Sendable, Equatable, Identifiable {
     public init(
         id: UUID = UUID(),
         callSign: String,
-        name: String,
+        firstName: String,
+        lastName: String,
         nickname: String = "",
         city: String,
         county: String,
         state: String = "",
-        persistentNotes: String = "",
-        temporaryNotes: String = "",
+        notes: String = "",
         hasAnnouncement: Bool = false,
         announcementCompleted: Bool = false
     ) {
         self.id = id
         self.callSign = callSign
-        self.name = name
+        self.firstName = firstName
+        self.lastName = lastName
         self.nickname = nickname
         self.city = city
         self.county = county
         self.state = state
-        self.persistentNotes = persistentNotes
-        self.temporaryNotes = temporaryNotes
+        self.notes = notes
         self.hasAnnouncement = hasAnnouncement
         self.announcementCompleted = announcementCompleted
     }
 
-    /// Build a check-in from a station record, carrying local nickname/notes.
-    public init(
-        record: HamRecord,
-        nickname: String = "",
-        persistentNotes: String = "",
-        temporaryNotes: String = "",
-        hasAnnouncement: Bool = false
-    ) {
-        self.init(
-            callSign: record.callSign,
-            name: record.name,
-            nickname: nickname,
-            city: record.city,
-            county: record.county,
-            state: record.state,
-            persistentNotes: persistentNotes,
-            temporaryNotes: temporaryNotes,
-            hasAnnouncement: hasAnnouncement
-        )
+    /// Build a check-in from a directory entry.
+    public init(entry: UserEntry) {
+        let name = entry.splitName
+        self.init(callSign: entry.callSign, firstName: name.first, lastName: name.last,
+                  nickname: entry.nickname, city: entry.city, county: entry.county,
+                  state: entry.state, notes: entry.notes)
     }
 
-    /// Build a check-in for an operator sharing another station's radio — a
-    /// second person checking in with one operator.
-    ///
-    /// Whatever is known about them wins; anything unknown inherits the host
-    /// station's location, which is more accurate than leaving it blank or
-    /// printing "Unknown" on the report, because they are physically there.
-    public static func sharingStation(
-        callSign: String,
-        record: HamRecord?,
-        nickname: String = "",
-        persistentNotes: String = "",
-        fallbackCity: String,
-        fallbackCounty: String,
-        fallbackState: String
-    ) -> CheckIn {
-        CheckIn(
-            callSign: callSign.trimmingCharacters(in: .whitespaces).uppercased(),
-            name: record?.name.meaningful ?? "Unknown",
-            nickname: nickname.trimmingCharacters(in: .whitespaces),
-            city: record?.city.meaningful ?? fallbackCity,
-            county: record?.county.meaningful ?? fallbackCounty,
-            state: record?.state.meaningful ?? fallbackState,
-            persistentNotes: persistentNotes
-        )
-    }
-
-    /// Both kinds of note as one string, for the report's single Notes column.
-    public var combinedNotes: String {
-        [persistentNotes, temporaryNotes]
-            .filter { !$0.isEmpty }
-            .joined(separator: "; ")
-    }
+    /// First and last name together, as the report and check-in list show it.
+    public var name: String { String.fullName(firstName, lastName) }
 
     /// Longest text placed in a report cell. A value from a restored database or
     /// a hostile QRZ response is otherwise unbounded, and `wrap` accepts any
@@ -185,11 +141,11 @@ public struct CheckIn: Sendable, Equatable, Identifiable {
 
     /// The row as ordered cells: Call Sign, Name, Nickname, City, County, Notes.
     public var tableRow: [String] {
-        [callSign, name, nickname, city, county, combinedNotes].map(Self.capped)
+        [callSign, name, nickname, city, county, notes].map(Self.capped)
     }
 
     /// Multi-line summary for the activity log, which net control reads from
-    /// during the net — so it carries both kinds of note, labelled.
+    /// during the net — so it carries the notes too.
     public var logLine: String {
         var line = "\(callSign) — \(name.meaningful ?? "Unknown")"
         if !nickname.isEmpty { line += " (\(nickname))" }
@@ -198,8 +154,7 @@ public struct CheckIn: Sendable, Equatable, Identifiable {
         if hasAnnouncement {
             line += announcementCompleted ? "  ✓ ANNOUNCEMENT (read)" : "  ★ ANNOUNCEMENT"
         }
-        if !persistentNotes.isEmpty { line += "\n    Notes: \(persistentNotes)" }
-        if !temporaryNotes.isEmpty { line += "\n    Tonight: \(temporaryNotes)" }
+        if !notes.isEmpty { line += "\n    Notes: \(notes)" }
         return line
     }
 }
@@ -208,10 +163,26 @@ extension String {
     /// Nil when this carries no real information. Both QRZ and this app fill
     /// missing fields with the literal "Unknown", so that counts as absent —
     /// otherwise "Unknown" would win over a value we actually have.
-    var meaningful: String? {
+    public var meaningful: String? {
         let trimmed = trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty,
               trimmed.caseInsensitiveCompare("Unknown") != .orderedSame else { return nil }
         return trimmed
+    }
+
+    /// "Theodore" + "Marks" → "Theodore Marks", without stray spaces when
+    /// either is missing.
+    public static func fullName(_ first: String, _ last: String) -> String {
+        [first, last].map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// The reverse, for a name only known as a whole. The last word is taken as
+    /// the surname, so "Theodore K Marks" keeps its middle initial with the
+    /// given name, as QRZ has it.
+    var splitIntoNames: (first: String, last: String) {
+        let words = split(separator: " ").map(String.init)
+        guard words.count > 1 else { return (words.first ?? "", "") }
+        return (words.dropLast().joined(separator: " "), words.last!)
     }
 }

@@ -158,12 +158,25 @@ final class NetSessionTests {
         return session
     }
 
+    /// Take call signs down in the spreadsheet, as typing them would.
     @discardableResult
-    private func add(_ call: String, to session: NetSession, extra: [String] = []) async -> Bool {
-        await session.saveCheckIns(
-            id: nil, callSign: call, name: "", nickname: "", city: "", county: "", state: "",
-            persistentNotes: "", temporaryNotes: "",
-            additional: extra.map { .init(callSign: $0) })
+    private func type(_ calls: String..., in session: NetSession) -> [CheckInBatch.Row.ID] {
+        calls.map { call in
+            let row = session.batch.rows.first(where: \.isBlank)!
+            session.batch.typeCallSign(call, of: row.id)
+            return row.id
+        }
+    }
+
+    /// Take call signs down, press Break, then Submit.
+    private func checkIn(_ calls: String..., to session: NetSession) async {
+        for call in calls { type(call, in: session) }
+        session.takeBreak()
+        await session.submitCheckIns()
+    }
+
+    private func stored(_ call: String, in session: NetSession) -> UserEntry? {
+        session.operatorRows().first { $0.callSign == call }
     }
 
     /// Wait for a condition that an in-flight task will bring about.
@@ -174,99 +187,184 @@ final class NetSessionTests {
 
     // MARK: Checking in
 
-    @Test func everyCallSignIsLookedUpOnSave() async {
+    @Test func breakShowsEveryoneThenSubmitLogsThem() async {
         let session = await runningNet()
-        await add("K7ABC", to: session, extra: ["K7DEF"])
+        session.presentAddCheckIn()
+        type("k7abc", "K7DEF", in: session)
+        #expect(session.checkIns.count == 1)            // nobody joins the net before Submit
+
+        session.takeBreak()
+        #expect(session.checkInPage == .summary)
+        #expect(session.batch.entered.count == 2)
+        #expect(session.checkIns.count == 1)
+
+        await session.submitCheckIns()
         #expect(session.checkIns.map(\.name) == ["Nora Control", "Ann Baker", "Dee Fox"])
-        #expect(session.checkIns.last?.city == "Bend")
+        #expect(session.checkIns.map(\.callSign) == ["W7SKW", "K7ABC", "K7DEF"])
+        #expect(session.log.last == "--- BREAK ---")
+        #expect(session.checkInPage == nil)
+        #expect(session.batch.entered.isEmpty)
+        #expect(stored("K7DEF", in: session)?.lastName == "Fox")
     }
 
-    /// Someone nobody knows, at a known operator's radio, is where that
-    /// operator is — including when the operator was only looked up on save.
-    @Test func unknownExtraStationUsesTheHostsLocation() async throws {
+    @Test func breakWithNobodyWaitingIsJustLogged() async {
         let session = await runningNet()
-        await add("K7ABC", to: session, extra: ["K7ZZZ"])
-        let guest = try #require(session.checkIns.last)
-        #expect(guest.callSign == "K7ZZZ")
-        #expect(guest.city == "Portland")
-        #expect(guest.county == "Multnomah")
-        #expect(guest.state == "OR")
+        session.presentAddCheckIn()
+        session.takeBreak()
+        #expect(session.checkInPage == nil)
+        #expect(session.log.last == "--- BREAK ---")
     }
 
-    /// A guest nobody knows, saved without a lookup, isn't written to the
-    /// directory as an empty row that would later hide them from QRZ.
+    /// Correcting a call sign on the summary refills its row.
+    @Test func callSignCanBeCorrectedOnTheSummary() async throws {
+        let session = await runningNet()
+        let id = try #require(type("K7ABC", in: session).first)
+        await session.batch.finishLookups()
+        session.takeBreak()
+        session.batch.typeCallSign("K7DEF", of: id)
+        await session.submitCheckIns()
+        let last = try #require(session.checkIns.last)
+        #expect(last.name == "Dee Fox")
+        #expect(last.city == "Bend")
+        #expect(stored("K7ABC", in: session) == nil)     // looked up, never submitted
+    }
+
+    @Test func detailsWithoutACallSignHoldUpTheBreak() async throws {
+        let session = await runningNet()
+        type("K7ABC", in: session)
+        session.batch.type("Bob", in: .firstName, of: session.batch.rows[1].id)
+        session.presentAddCheckIn()
+        session.takeBreak()
+        #expect(session.checkInPage == .entry)
+        #expect(session.errorMessage?.contains("Row 2") == true)
+    }
+
+    @Test func closingTheWindowKeepsWhatWasTyped() async {
+        let session = await runningNet()
+        session.presentAddCheckIn()
+        type("K7ABC", in: session)
+        session.closeCheckIns()
+        #expect(session.batch.waitingCount == 1)
+        #expect(session.hasUnsavedNet)
+        #expect(session.saveUnsavedReports())            // quitting saves them too
+        #expect(session.checkIns.last?.callSign == "K7ABC")
+        #expect(session.batch.waitingCount == 0)
+    }
+
+    @Test func reportWaitsForUnsubmittedCheckIns() async {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        type("K7ABC", in: session)
+        await session.generateReport()
+        #expect(session.reportCount == 0)
+        #expect(session.checkInPage == .summary)
+        await session.submitCheckIns()
+        await session.generateReport()
+        #expect(session.lastResult?.totalCheckins == 2)
+    }
+
+    @Test func tickedRowsCarryThrough() async throws {
+        let session = await runningNet()
+        let ids = type("K7ABC", "K7DEF", in: session)
+        session.batch.setReceivingStation(true, of: ids[0])
+        session.batch.setReceivingStation(true, of: ids[1])     // only one can be
+        session.batch.setAnnouncement(true, of: ids[0])
+        session.batch.type("Deedee", in: .nickname, of: ids[1])
+        session.takeBreak()
+        await session.submitCheckIns()
+        #expect(session.receivingStation == "K7DEF")
+        #expect(session.receivingNickname == "Deedee")
+        #expect(session.announcements.map(\.callSign) == ["K7ABC"])
+        #expect(stored("K7DEF", in: session)?.nickname == "Deedee")
+    }
+
+    @Test func aRepeatedCallSignIsSubmittedOnce() async {
+        let session = await runningNet()
+        await checkIn("K7ABC", "k7abc", to: session)
+        #expect(session.checkIns.map(\.callSign) == ["W7SKW", "K7ABC"])
+    }
+
+    /// Notes are kept with the operator and come back next time.
+    @Test func notesAndNicknameComeBackFromTheDirectory() async throws {
+        let session = await runningNet()
+        let id = try #require(type("K7ABC", in: session).first)
+        session.batch.type("Annie", in: .nickname, of: id)
+        session.batch.type("Liaison", in: .notes, of: id)
+        session.takeBreak()
+        await session.submitCheckIns()
+
+        session.resetNet()
+        type("K7ABC", in: session)
+        let row = session.batch.rows[0]
+        #expect(row.lookup == .local)
+        #expect([row.firstName, row.nickname, row.lastName, row.city, row.notes]
+                == ["Ann", "Annie", "Baker", "Portland", "Liaison"])
+    }
+
     @Test func unknownStationIsNotStored() async {
         let session = await runningNet()
-        await add("K7ZZZ", to: session)
+        await checkIn("K7ZZZ", to: session)
         #expect(session.checkIns.last?.callSign == "K7ZZZ")
-        #expect(!session.operatorRows().contains { $0.callSign == "K7ZZZ" })
+        #expect(stored("K7ZZZ", in: session) == nil)
     }
 
-    @Test func savingWithoutLookUpKeepsWhatTheDirectoryKnows() async throws {
-        let session = await runningNet()
-        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", nickname: "Annie",
-                                       city: "Portland", county: "Multnomah", state: "OR",
-                                       persistentNotes: "Liaison"))
-        await add("K7ABC", to: session)
-        let stored = try #require(session.operatorRows().first { $0.callSign == "K7ABC" })
-        #expect(stored.nickname == "Annie")
-        #expect(stored.persistentNotes == "Liaison")
-        #expect(stored.name == "Ann Baker")
-    }
+    // MARK: Changing a logged check-in
 
-    /// Correcting a logged call sign must not file the first operator's
-    /// details under the second — unless nothing is known about the second,
-    /// when what is on the form is all there is.
-    @Test func correctingACallSignBringsTheRightOperator() async throws {
+    @Test func editingShowsTheSameDetailsAndSavesThem() async throws {
         let session = await runningNet()
-        await add("K7ABC", to: session)
+        await checkIn("K7ABC", to: session)
         let logged = try #require(session.checkIns.last)
-        let filled = UserEntry(callSign: logged.callSign, name: logged.name, nickname: "Annie",
-                               city: logged.city, county: logged.county, state: logged.state,
-                               persistentNotes: "Ann's notes")
-        func correct(to call: String) async {
-            await session.saveCheckIns(
-                id: logged.id, callSign: call, name: filled.name, nickname: filled.nickname,
-                city: filled.city, county: filled.county, state: filled.state,
-                persistentNotes: filled.persistentNotes, temporaryNotes: "", filledFrom: filled)
+        session.presentEditCheckIn(id: logged.id)
+        let edit = try #require(session.edit)
+        #expect(edit.rows.count == 1)
+        #expect(edit.rows[0].lastName == "Baker")
+        edit.type("", in: .city, of: edit.rows[0].id)            // clearing a cell is an edit
+        edit.type("Moved", in: .notes, of: edit.rows[0].id)
+        await session.saveEdit()
+        #expect(session.edit == nil)
+        #expect(session.checkIns.count == 2)
+        #expect(session.checkIns.last?.id == logged.id)
+        #expect(session.checkIns.last?.city == "")
+        #expect(stored("K7ABC", in: session)?.notes == "Moved")
+    }
+
+    /// Correcting a logged call sign brings in the right operator, but keeps
+    /// what is there when nothing is known about the new one.
+    @Test func correctingALoggedCallSign() async throws {
+        let session = await runningNet()
+        let id = try #require(type("K7ABC", in: session).first)
+        session.batch.type("Annie", in: .nickname, of: id)
+        session.takeBreak()
+        await session.submitCheckIns()
+        let logged = try #require(session.checkIns.last)
+
+        func correct(to call: String) async throws {
+            session.presentEditCheckIn(id: logged.id)
+            let edit = try #require(session.edit)
+            for end in 1...call.count { edit.typeCallSign(String(call.prefix(end)), of: edit.rows[0].id) }
+            await session.saveEdit()
         }
-
-        await correct(to: "K7DEF")
-        let fixed = try #require(session.checkIns.last)
-        #expect(fixed.name == "Dee Fox")
-        #expect(fixed.city == "Bend")
-        #expect(fixed.nickname.isEmpty)
-        #expect(fixed.persistentNotes.isEmpty)
-        #expect(session.operatorRows().first { $0.callSign == "K7DEF" }?.name == "Dee Fox")
-
-        await correct(to: "K7ZZZ")
+        try await correct(to: "K7ZZZ")
+        #expect(session.checkIns.last?.callSign == "K7ZZZ")
         #expect(session.checkIns.last?.name == "Ann Baker")
+        try await correct(to: "K7DEF")
+        #expect(session.checkIns.last?.name == "Dee Fox")
+        #expect(session.checkIns.last?.nickname == "")
+        #expect(stored("K7DEF", in: session)?.nickname == "")
     }
 
-    /// Clearing a field on an entry that was looked up is a real edit.
-    @Test func clearingAFilledFieldSticks() async throws {
+    @Test func untickingTheReceivingStationUnsetsIt() async throws {
         let session = await runningNet()
-        let ann = UserEntry(callSign: "K7ABC", name: "Ann Baker", nickname: "Annie", city: "Portland")
-        session.saveOperator(ann)
-        await session.saveCheckIns(id: nil, callSign: "K7ABC", name: ann.name, nickname: "", city: ann.city,
-                                   county: "", state: "", persistentNotes: "", temporaryNotes: "",
-                                   filledFrom: ann)
-        #expect(session.operatorRows().first { $0.callSign == "K7ABC" }?.nickname == "")
-    }
-
-    @Test func retypingAnExtraLineForgetsItsLookup() async throws {
-        let session = await runningNet()
-        var line = NetSession.AdditionalStation(callSign: "K7ABC")
-        line.lookup = .init(callSign: "K7ABC", entry: UserEntry(callSign: "K7ABC", name: "Ann", nickname: "Annie"),
-                            source: .localDirectory)
-        line.nickname = "Annie"
-        line.dropStaleLookup()
-        #expect(line.nickname == "Annie")        // still the same call sign
-        line.callSign = "K7DEF"
-        line.dropStaleLookup()
-        #expect(line.nickname.isEmpty)
-        #expect(line.lookup == nil)
-        #expect(await session.lookUp(line)?.entry?.name == "Dee Fox")
+        let id = try #require(type("K7ABC", in: session).first)
+        session.batch.setReceivingStation(true, of: id)
+        session.takeBreak()
+        await session.submitCheckIns()
+        session.presentEditCheckIn(id: try #require(session.checkIns.last).id)
+        let edit = try #require(session.edit)
+        #expect(edit.rows[0].isReceivingStation)
+        edit.setReceivingStation(false, of: edit.rows[0].id)
+        await session.saveEdit()
+        #expect(session.receivingStation.isEmpty)
     }
 
     // MARK: Reports
@@ -276,7 +374,7 @@ final class NetSessionTests {
         session.receivingStation = "W1AW"
         await session.generateReport()
         #expect(!session.hasUnsavedNet)
-        await add("K7ABC", to: session)
+        await checkIn("K7ABC", to: session)
         #expect(session.hasUnsavedNet)
         #expect(session.saveUnsavedReports())
         #expect(!session.hasUnsavedNet)
@@ -370,11 +468,13 @@ final class NetSessionTests {
     @Test func newNetDropsACheckInStillInFlight() async throws {
         let session = await runningNet()
         FakeQRZ.holdLookups()
-        let save = Task { await add("K7ABC", to: session, extra: ["K7DEF"]) }
+        type("K7ABC", in: session)
+        session.takeBreak()
+        let submit = Task { await session.submitCheckIns() }
         try await until { FakeQRZ.waitingCount == 1 }
         session.resetNet()
         FakeQRZ.releaseLookups()
-        _ = await save.value
+        await submit.value
         #expect(session.checkIns.isEmpty)
         #expect(session.log.isEmpty)
     }
@@ -383,9 +483,9 @@ final class NetSessionTests {
 
     @Test func everyDirectoryWriteBumpsTheRevision() async {
         let session = await runningNet()
-        await add("K7ABC", to: session)
+        await checkIn("K7ABC", to: session)
         let before = session.databaseRevision
-        await add("K7ABC", to: session)          // already known: an UPDATE, not an INSERT
+        await checkIn("K7ABC", to: session)      // already known: an UPDATE, not an INSERT
         #expect(session.databaseRevision > before)
     }
 
@@ -394,5 +494,136 @@ final class NetSessionTests {
         #expect(session.outputDirectory.path == folder.path)
         #expect(session.databaseError == nil)
         #expect(!session.isSignedIn)
+    }
+}
+
+/// The spreadsheet's own behaviour, with a directory and QRZ of its own.
+@Suite("Check-in spreadsheet", .timeLimit(.minutes(1)))
+@MainActor
+final class CheckInBatchTests {
+    private var asked: [String] = []
+    private var local: [String: UserEntry] = [
+        "K7ABC": UserEntry(callSign: "K7ABC", name: "Ann Baker", nickname: "Annie", city: "Portland",
+                           county: "Multnomah", state: "OR", notes: "Liaison"),
+        "K7NIC": UserEntry(callSign: "K7NIC", name: "", nickname: "Nick", notes: "Mobile"),
+    ]
+    private lazy var batch = CheckInBatch(
+        directory: { [unowned self] in local[$0] },
+        qrz: { [unowned self] call in
+            asked.append(call)
+            guard ["K7DEF", "K7NIC", "K7ABC"].contains(call) else { return .miss("No record") }
+            return .found(HamRecord(callSign: call, name: "Dee Fox", firstName: "Dee", lastName: "Fox",
+                                    street: "9 Rd", city: "Bend", county: "Unknown", state: "OR"))
+        },
+        pause: .milliseconds(40))
+
+    private func typeOut(_ call: String, row: Int = 0) {
+        for end in 1...call.count { batch.typeCallSign(String(call.prefix(end)), of: batch.rows[row].id) }
+    }
+    private func settle() async throws { try await Task.sleep(for: .milliseconds(150)) }
+
+    @Test func directoryAnswersAtOnceWithoutAskingQRZ() {
+        typeOut("K7ABC")
+        #expect(batch.rows[0].firstName == "Ann")
+        #expect(batch.rows[0].nickname == "Annie")
+        #expect(batch.rows[0].notes == "Liaison")
+        #expect(batch.rows[0].lookup == .local)
+        #expect(asked.isEmpty)
+    }
+
+    @Test func qrzIsAskedOnceAfterAPause() async throws {
+        typeOut("K7DEF")
+        #expect(asked.isEmpty)
+        try await settle()
+        #expect(asked == ["K7DEF"])                          // not K7D or K7DE on the way
+        #expect(batch.rows[0].lastName == "Fox")
+        #expect(batch.rows[0].county == "")                  // QRZ's "Unknown" is a blank cell
+        #expect(batch.rows[0].lookup == .qrz)
+
+        typeOut("K7DEF", row: 1)                             // remembered, though not yet saved
+        try await settle()
+        #expect(asked == ["K7DEF"])
+        #expect(batch.rows[1].lastName == "Fox")
+        #expect(batch.isRepeat(batch.rows[1]) && !batch.isRepeat(batch.rows[0]))
+    }
+
+    /// A directory row with only a nickname and notes still goes to QRZ, and
+    /// keeps both.
+    @Test func thinDirectoryRowIsCompletedFromQRZ() async throws {
+        typeOut("K7NIC")
+        #expect(batch.rows[0].nickname == "Nick")
+        try await settle()
+        #expect(batch.rows[0].nickname == "Nick")
+        #expect(batch.rows[0].notes == "Mobile")
+        #expect(batch.rows[0].city == "Bend")
+    }
+
+    @Test func slowAnswerDoesNotReplaceWhatWasTypedMeanwhile() async throws {
+        typeOut("K7DEF")
+        batch.type("Deedee", in: .firstName, of: batch.rows[0].id)
+        try await settle()
+        #expect(batch.rows[0].firstName == "Deedee")
+        #expect(batch.rows[0].lastName == "Fox")
+    }
+
+    @Test func changingTheCallSignChangesTheRest() async throws {
+        typeOut("K7ABC")
+        let id = batch.rows[0].id
+        batch.type("Has traffic", in: .notes, of: id)
+        batch.type("Anne", in: .firstName, of: id)
+        batch.typeCallSign("K7DEF", of: id)
+        #expect(batch.rows[0].city == "")                    // Ann's details go at once
+        #expect(batch.rows[0].nickname == "")
+        try await settle()
+        #expect(batch.rows[0].firstName == "Dee")            // even a name typed for the old one
+        #expect(batch.rows[0].notes == "Has traffic")        // but notes typed here stay
+    }
+
+    @Test func unknownStationSaysSoAndCanBeTypedByHand() async throws {
+        typeOut("K7ZZZ")
+        batch.type("Zed", in: .firstName, of: batch.rows[0].id)
+        try await settle()
+        #expect(batch.rows[0].lookup == .notFound("No record"))
+        #expect(batch.rows[0].firstName == "Zed")
+    }
+
+    @Test func refreshAsksQRZButKeepsNicknameAndNotes() async throws {
+        typeOut("K7ABC")
+        batch.refreshFromQRZ(batch.rows[0].id)
+        try await settle()
+        #expect(asked == ["K7ABC"])
+        #expect(batch.rows[0].firstName == "Dee")
+        #expect(batch.rows[0].nickname == "Annie")
+        #expect(batch.rows[0].notes == "Liaison")
+    }
+
+    @Test func removingARowDropsItsLookup() async throws {
+        typeOut("K7DEF")
+        batch.remove(batch.rows[0].id)
+        try await settle()
+        #expect(asked.isEmpty)
+        #expect(batch.entered.isEmpty)
+    }
+
+    @Test func thereIsAlwaysAnEmptyRow() {
+        for n in 0..<12 { batch.type("x", in: .notes, of: batch.rows[n].id) }
+        #expect(batch.rows.count == 13)
+        #expect(batch.rows.last?.isBlank == true)
+    }
+
+    @Test func caseAndSpacesDoNotMatter() {
+        typeOut(" k7abc")
+        #expect(batch.rows[0].callSign == " k7abc")          // not rewritten while typing
+        #expect(batch.rows[0].normalizedCall == "K7ABC")
+        #expect(batch.rows[0].firstName == "Ann")
+    }
+
+    @Test func onlyWholeCallSignsGoToQRZ() {
+        for call in ["W7SKW", "K7A", "AA7BQ", "2E0ABC", "3DA0AB", "VE7/W7SKW", "W7SKW/P", "S51AB"] {
+            #expect(CheckInBatch.looksLikeCallSign(call), "\(call)")
+        }
+        for text in ["W", "W7", "W7SKW/", "BOB", "7", "NET1", "W7SKWXY"] {
+            #expect(!CheckInBatch.looksLikeCallSign(text), "\(text)")
+        }
     }
 }

@@ -97,7 +97,7 @@ struct NetReportApp: App {
                 Button("Reveal Reports Folder") { session.revealOutputFolder() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
 
-                Button("Add Check-in…") { session.presentAddCheckIn() }
+                Button("Add Check-ins…") { session.presentAddCheckIn() }
                     .keyboardShortcut("k", modifiers: .command)
                     .disabled(!session.netStarted)
 

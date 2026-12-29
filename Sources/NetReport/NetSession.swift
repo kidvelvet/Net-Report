@@ -55,26 +55,19 @@ final class NetSession {
     var errorMessage: String?
     private(set) var lastResult: NetReportResult?
 
-    // MARK: Check-in editor (secondary window)
-    /// Non-nil while the add/edit check-in window is open.
-    var editorTarget: EditorTarget?
+    // MARK: Taking check-ins
+    /// Call signs taken down but not yet submitted. Kept when the window is
+    /// closed, so nothing typed is lost by closing it.
+    @ObservationIgnored private(set) lazy var batch = makeBatch()
+    /// Which page of the check-in window is showing; nil when it is closed.
+    private(set) var checkInPage: CheckInPage?
+    /// One logged check-in opened for changing.
+    private(set) var edit: CheckInBatch?
+    /// True while Submit waits for lookups, when a second click would log
+    /// everything twice.
+    private(set) var isSubmitting = false
 
-    enum EditorTarget: Identifiable, Equatable {
-        case add
-        case edit(CheckIn)
-
-        var id: String {
-            switch self {
-            case .add:            return "add"
-            case .edit(let c):    return c.id.uuidString
-            }
-        }
-
-        var existing: CheckIn? {
-            if case .edit(let c) = self { return c }
-            return nil
-        }
-    }
+    enum CheckInPage { case entry, summary }
 
     // MARK: Database
     private(set) var database: NetDatabase
@@ -552,24 +545,31 @@ final class NetSession {
         // Local directory first, then QRZ — the editor's own precedence, so a
         // known operator starts the net with no network at all.
         let net = netID
-        let resolved = await resolveStation(callSign: call)
-        guard netID == net else { return }
-        let entry = resolved.entry
-        if case .notFound = resolved.source {
-            errorMessage = client == nil
-                ? "Not signed in to QRZ — starting the net with placeholder details. "
-                    + "Edit your check-in to fill them in."
-                : "Couldn't look up \(call) on QRZ — starting the net anyway; "
-                    + "edit your entry to fill in the details."
+        var entry = userDatabase.find(callSign: call)
+        if entry?.hasStationDetails != true {
+            isBusy = true
+            let answer = await askQRZ(call)
+            isBusy = false
+            guard netID == net else { return }
+            switch answer {
+            case .found(let record):
+                storeDirectoryInfo(record)
+                entry = userDatabase.find(callSign: call) ?? UserEntry(record: record)
+            case .miss:
+                errorMessage = client == nil
+                    ? "Not signed in to QRZ — starting the net with placeholder details. "
+                        + "Edit your check-in to fill them in."
+                    : "Couldn't look up \(call) on QRZ — starting the net anyway; "
+                        + "edit your entry to fill in the details."
+            }
         }
-        let record = entry.hasStationDetails ? entry.record : nil
-        operatorRecord = record
-        // The directory's nickname and persistent notes come along either way:
-        // they are what net control reads out about each station.
-        let seed: CheckIn = record.map {
-            CheckIn(record: $0, nickname: entry.nickname, persistentNotes: entry.persistentNotes)
-        } ?? CheckIn(callSign: call, name: "Unknown", nickname: entry.nickname,
-                     city: "Unknown", county: "Unknown", persistentNotes: entry.persistentNotes)
+        operatorRecord = entry.flatMap { $0.hasStationDetails ? $0.record : nil }
+        // The directory's nickname and notes come along either way: they are
+        // what net control reads out about each station.
+        var seed = CheckIn(entry: entry ?? UserEntry(callSign: call, name: ""))
+        if operatorRecord == nil {
+            seed.firstName = "Unknown"; seed.city = "Unknown"; seed.county = "Unknown"
+        }
         checkIns = [seed]
         netStarted = true
         append(log: "Net started. Operator \(call) checked in.")
@@ -583,310 +583,130 @@ final class NetSession {
             .flatMap { $0.hasStationDetails ? $0.record : nil } ?? operatorRecord
     }
 
-    // MARK: - Check-in entry
+    // MARK: - Taking check-ins
 
-    /// Where a station's details came from, for the editor's status line.
-    enum LookupSource: Equatable {
-        case localDirectory
-        case qrz
-        case notFound(String)
-    }
-
-    struct ResolvedStation: Equatable {
-        var entry: UserEntry
-        var source: LookupSource
-    }
-
-    /// Force a QRZ lookup even when the station is already known locally, to fill
-    /// in details a local-only record is missing. The refreshed address data is
-    /// cached, but the operator's **nickname and persistent notes are preserved**.
-    func refreshFromQRZ(callSign: String) async -> ResolvedStation {
-        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        guard !call.isEmpty else { return Self.enterCallSign }
-        // No sign-in sheet from here: this runs from inside the entry window,
-        // and a second sheet would replace it and lose what was typed.
-        let resolved = await lookUpOnQRZ(call, local: userDatabase.find(callSign: call),
-                                         notSignedIn: "Sign in to QRZ.com (File menu) to refresh.")
-        if resolved.source == .qrz { append(log: "Refreshed \(call) from QRZ.") }
-        return resolved
-    }
-
-    /// Resolve a call sign for the editor: **the local operator directory first**,
-    /// falling back to QRZ only when the station isn't already known. A fresh QRZ
-    /// result is cached locally (without disturbing any saved nickname/notes).
-    ///
-    /// A directory row with no name or location — one holding only a nickname,
-    /// say — doesn't count as known: QRZ is still asked, so a row like that
-    /// can't permanently hide an operator's details.
-    func resolveStation(callSign: String) async -> ResolvedStation {
-        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        guard !call.isEmpty else { return Self.enterCallSign }
-
-        // 1. Local directory — no network needed.
-        let local = userDatabase.find(callSign: call)
-        if let local, local.hasStationDetails {
-            return ResolvedStation(entry: local, source: .localDirectory)
-        }
-
-        // 2. QRZ.
-        return await lookUpOnQRZ(call, local: local,
-                                 notSignedIn: "Not in the local directory, and you are not signed in to QRZ.")
-    }
-
-    private static let enterCallSign = ResolvedStation(entry: UserEntry(callSign: "", name: ""),
-                                                       source: .notFound("Enter a call sign."))
-
-    /// Ask QRZ about `call` and cache the answer. Whatever the outcome, the
-    /// returned entry carries any nickname and notes already in the directory
-    /// (`local`, which the caller has already read).
-    private func lookUpOnQRZ(_ call: String, local: UserEntry?, notSignedIn: String) async -> ResolvedStation {
-        func miss(_ message: String) -> ResolvedStation {
-            ResolvedStation(entry: local ?? UserEntry(callSign: call, name: ""), source: .notFound(message))
-        }
-        guard let client else { return miss(notSignedIn) }
-
-        isBusy = true
-        defer { isBusy = false }
+    /// Ask QRZ about a call sign, without storing the answer: a row being typed
+    /// may pass through other people's call signs on the way to the right one.
+    private func askQRZ(_ call: String) async -> CheckInBatch.QRZAnswer {
+        guard let client else { return .miss("Not in your directory, and you are not signed in to QRZ.") }
         do {
             guard let record = try await client.lookup(callSign: call) else {
-                return miss("No QRZ record found for \(call).")
+                return .miss("No QRZ record found for \(call).")
             }
-            // saveDirectoryInfo updates address fields only — nickname and
-            // persistent notes already in the directory are left untouched.
-            storeDirectoryInfo(record)
-            return ResolvedStation(entry: userDatabase.find(callSign: call) ?? UserEntry(record: record),
-                                   source: .qrz)
+            return .found(record)
         } catch {
-            return miss("Lookup failed: \(error.localizedDescription)")
+            return .miss("Lookup failed: \(error.localizedDescription)")
         }
     }
 
-    // MARK: - Check-in editor
+    private func makeBatch(editing row: (id: CheckIn.ID, row: CheckInBatch.Row)? = nil) -> CheckInBatch {
+        CheckInBatch(directory: { [weak self] in self?.userDatabase.find(callSign: $0) },
+                     qrz: { [weak self] in await self?.askQRZ($0) ?? .miss("") },
+                     editing: row)
+    }
 
-    func presentAddCheckIn() { editorTarget = .add }
+    /// True when a station has already been logged tonight.
+    func isCheckedIn(_ call: String) -> Bool { checkIns.contains { $0.callSign == call } }
+
+    func presentAddCheckIn() { checkInPage = .entry }
+
+    /// Close the check-in window. What was typed is kept for next time.
+    func closeCheckIns() { checkInPage = nil }
+
+    /// Break: show everyone taken down since the last one, so net control can
+    /// recognize them before they are submitted. With nobody waiting, it is
+    /// simply logged.
+    func takeBreak() {
+        guard !batch.entered.isEmpty else {
+            logBreak()
+            checkInPage = nil
+            return
+        }
+        guard hasEveryCallSign(batch) else { return }
+        checkInPage = .summary
+    }
+
+    /// Submit: log everyone on the summary page, then the break.
+    func submitCheckIns() async {
+        guard !isSubmitting, hasEveryCallSign(batch) else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        let net = netID
+        await batch.finishLookups()
+        guard netID == net else { return }
+        logBatch()
+        logBreak()
+        checkInPage = nil
+    }
+
+    private func logBatch() {
+        var seen: Set<String> = []
+        for row in batch.entered where !row.normalizedCall.isEmpty {
+            guard seen.insert(row.normalizedCall).inserted else {
+                append(log: "Skipped a second entry for \(row.normalizedCall).")
+                continue
+            }
+            log(row)
+        }
+        batch.clear()
+    }
+
+    private func hasEveryCallSign(_ batch: CheckInBatch) -> Bool {
+        guard let row = batch.rowMissingCallSign else { return true }
+        errorMessage = batch.editing == nil
+            ? "Row \(row) has details but no call sign. Add one, or remove the row."
+            : "A call sign is required."
+        return false
+    }
+
+    // MARK: Changing a logged check-in
 
     func presentEditCheckIn(id: UUID) {
         guard let checkIn = checkIns.first(where: { $0.id == id }) else { return }
-        editorTarget = .edit(checkIn)
+        edit = makeBatch(editing: (id, CheckInBatch.Row(
+            editing: checkIn, isReceivingStation: isReceivingStation(checkIn.callSign))))
     }
 
-    func dismissEditor() { editorTarget = nil }
+    func cancelEdit() { edit = nil }
 
-    /// One extra operator checking in from the same station as the primary
-    /// entry — a second person at one radio, which happens regularly on a net.
-    struct AdditionalStation: Identifiable, Equatable {
-        let id = UUID()
-        var callSign: String = ""
-        var nickname: String = ""
-        /// The last lookup done for this line. Only trusted while it still
-        /// matches the call sign in the field — retyping invalidates it.
-        var lookup: Lookup?
-
-        struct Lookup: Equatable {
-            var callSign: String
-            /// Nil when nothing was found (or the lookup could not run).
-            var entry: UserEntry?
-            var source: LookupSource
-        }
-
-        var normalizedCall: String {
-            callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        }
-
-        var isBlank: Bool { normalizedCall.isEmpty }
-
-        /// The lookup result, if it is for the call sign currently typed.
-        var currentLookup: Lookup? {
-            lookup?.callSign == normalizedCall ? lookup : nil
-        }
-
-        /// Forget a lookup once the call sign no longer matches it, along with
-        /// the nickname it filled in — that is the first operator's.
-        mutating func dropStaleLookup() {
-            guard let stale = lookup, currentLookup == nil else { return }
-            if nickname == stale.entry?.nickname { nickname = "" }
-            lookup = nil
-        }
-    }
-
-    /// Look up one extra line the same way the main call sign is looked up.
-    func lookUp(_ station: AdditionalStation) async -> AdditionalStation.Lookup? {
-        let call = station.normalizedCall
-        guard !call.isEmpty else { return nil }
-        let resolved = await resolveStation(callSign: call)
-        if case .notFound = resolved.source {
-            return .init(callSign: call, entry: nil, source: resolved.source)
-        }
-        return .init(callSign: call, entry: resolved.entry, source: resolved.source)
-    }
-
-    /// Save the primary entry and any additional stations checking in with it.
-    ///
-    /// The extras are resolved the same way the editor resolves a call sign —
-    /// local directory first, QRZ only on a miss — and anything still unknown
-    /// inherits the primary's location, since by definition they are at the
-    /// same radio. Returns true when the primary entry was accepted.
-    @discardableResult
-    func saveCheckIns(
-        id: UUID?,
-        callSign: String,
-        name: String,
-        nickname: String,
-        city: String,
-        county: String,
-        state: String,
-        persistentNotes: String,
-        temporaryNotes: String,
-        hasAnnouncement: Bool = false,
-        isReceivingStation: Bool = false,
-        additional: [AdditionalStation] = [],
-        filledFrom: UserEntry? = nil,
-        keepEditorOpen: Bool = false
-    ) async -> Bool {
-        let net = netID
-        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        var form = UserEntry(callSign: call, name: name, nickname: nickname, city: city,
-                             county: county, state: state, persistentNotes: persistentNotes)
-
-        // Saved without Look Up: resolve it now, exactly as the extra lines
-        // are, and keep whatever is known for every field left blank — rather
-        // than writing those blanks over the directory entry.
-        var known: UserEntry?
-        if filledFrom?.callSign != call {
-            let found = await resolveStation(callSign: call).entry
-            guard netID == net else { return false }
-            known = found
-            // The call sign was changed after the form was filled in: what is
-            // known about the new one beats details that belong to the old.
-            if let filledFrom, found.hasStationDetails {
-                form = form.removingValues(copiedFrom: filledFrom)
-            }
-        }
-
-        // Keep the editor open through the primary save so a rejection doesn't
-        // close the window and lose what was typed.
-        guard saveCheckIn(
-            id: id, callSign: call, name: form.name, nickname: form.nickname,
-            city: form.city, county: form.county, state: form.state,
-            persistentNotes: form.persistentNotes, temporaryNotes: temporaryNotes,
-            hasAnnouncement: hasAnnouncement, isReceivingStation: isReceivingStation,
-            fillingBlanksFrom: known,
-            keepEditorOpen: true
-        ) else { return false }
-
-        // Where the host actually is, as just saved — the form's own fields are
-        // still blank when the call sign was only resolved on save.
-        let host = id.flatMap { id in checkIns.first { $0.id == id } } ?? checkIns.last
-        let fallback = (city: host?.city ?? "", county: host?.county ?? "", state: host?.state ?? "")
-        var seen: Set<String> = [call]
-
-        for station in additional where !station.isBlank {
-            let extra = station.normalizedCall
-            guard seen.insert(extra).inserted else {
-                append(log: "Skipped duplicate \(extra) in this entry.")
-                continue
-            }
-            await addAdditionalStation(extra,
-                                       nickname: station.nickname.trimmingCharacters(in: .whitespaces),
-                                       lookup: station.currentLookup,
-                                       sharingLocation: fallback)
-            guard netID == net else { return false }
-        }
-
-        if !keepEditorOpen { editorTarget = nil }
-        return true
-    }
-
-    /// Resolve and append one extra station, reusing whatever the directory
-    /// already knows so a saved nickname or persistent notes are not lost.
-    private func addAdditionalStation(
-        _ call: String,
-        nickname: String,
-        lookup: AdditionalStation.Lookup?,
-        sharingLocation fallback: (city: String, county: String, state: String)
-    ) async {
-        // A line already looked up in the editor is trusted as-is — the
-        // operator has seen the result — so one call sign costs one lookup,
-        // not one in the editor and another on save. Anything else resolves
-        // exactly as the editor would: directory first, QRZ on a miss.
-        let net = netID
-        var entry: UserEntry
-        if let lookup {
-            entry = lookup.entry ?? userDatabase.find(callSign: call) ?? UserEntry(callSign: call, name: "")
-        } else {
-            entry = await resolveStation(callSign: call).entry
-            guard netID == net else { return }
-        }
-
-        // Persist a nickname typed here; the rest of the row is what the
-        // directory already holds, so its notes are kept.
-        if !nickname.isEmpty, nickname != entry.nickname {
-            entry.nickname = nickname
-            try? storeOperator(entry)
-        }
-
-        // Fields with nothing in them fall back to the host station's location.
-        let checkIn = CheckIn.sharingStation(
-            callSign: call,
-            record: entry.record,
-            nickname: entry.nickname,
-            persistentNotes: entry.persistentNotes,
-            fallbackCity: fallback.city,
-            fallbackCounty: fallback.county,
-            fallbackState: fallback.state)
-        checkIns.append(checkIn)
-        append(log: checkIn.logLine)
-    }
-
-    /// Add a new check-in or update an existing one, and persist the operator's
-    /// details (nickname + notes included) to the local directory.
-    ///
-    /// Set `isReceivingStation` to also make this operator the NTS receiving
-    /// station. `keepEditorOpen` leaves the entry window up for the next call
-    /// sign ("Save and Add New"). Returns false when the entry was rejected.
-    @discardableResult
-    func saveCheckIn(
-        id: UUID?,
-        callSign: String,
-        name: String,
-        nickname: String,
-        city: String,
-        county: String,
-        state: String,
-        persistentNotes: String,
-        temporaryNotes: String,
-        hasAnnouncement: Bool = false,
-        isReceivingStation: Bool = false,
-        fillingBlanksFrom fill: UserEntry? = nil,
-        keepEditorOpen: Bool = false
-    ) -> Bool {
-        let call = callSign.trimmingCharacters(in: .whitespaces).uppercased()
-        guard !call.isEmpty else {
+    func saveEdit() async {
+        guard let edit, let id = edit.editing, !isSubmitting, hasEveryCallSign(edit) else { return }
+        guard edit.waitingCount == 1 else {
             errorMessage = "A call sign is required."
-            return false
+            return
         }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        let net = netID
+        await edit.finishLookups()
+        guard netID == net, self.edit === edit, let row = edit.rows.first else { return }
+        log(row, replacing: id)
+        self.edit = nil
+    }
 
-        // Keep any first/last name split we already know, so nickname handling
-        // and the directory entry stay accurate after an edit.
+    private func isReceivingStation(_ call: String) -> Bool {
+        !call.isEmpty && call.caseInsensitiveCompare(receivingStation) == .orderedSame
+    }
+
+    // MARK: Logging
+
+    /// Add a row to the net, or replace a check-in with it, and save the
+    /// operator's details to the directory.
+    private func log(_ row: CheckInBatch.Row, replacing id: CheckIn.ID? = nil) {
+        func cell(_ field: CheckInBatch.Field) -> String {
+            row[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let call = row.normalizedCall
         let known = userDatabase.find(callSign: call)
         let entry = UserEntry(
             callSign: call,
-            name: name.trimmingCharacters(in: .whitespaces),
-            firstName: known?.firstName ?? "",
-            lastName: known?.lastName ?? "",
-            nickname: nickname.trimmingCharacters(in: .whitespaces),
-            street: known?.street ?? "",
-            city: city.trimmingCharacters(in: .whitespaces),
-            county: county.trimmingCharacters(in: .whitespaces),
-            state: state.trimmingCharacters(in: .whitespaces),
-            persistentNotes: persistentNotes.trimmingCharacters(in: .whitespacesAndNewlines)
-        ).fillingBlanks(from: fill?.callSign == call ? fill : nil)
-        // Only persistent notes are stored; temporary notes stay in this net.
+            name: .fullName(cell(.firstName), cell(.lastName)),
+            firstName: cell(.firstName), lastName: cell(.lastName), nickname: cell(.nickname),
+            street: row.street.isEmpty ? known?.street ?? "" : row.street,
+            city: cell(.city), county: cell(.county), state: cell(.state), notes: cell(.notes))
         // A call sign nobody knows anything about isn't written at all: an
         // empty row would later pass for a directory hit and block QRZ.
-        let worthStoring = known != nil || entry.hasStationDetails
-            || !entry.nickname.isEmpty || !entry.persistentNotes.isEmpty
-        if worthStoring {
+        if known != nil || entry.hasStationDetails || !entry.nickname.isEmpty || !entry.notes.isEmpty {
             do {
                 try storeOperator(entry, isNew: known == nil)
             } catch {
@@ -894,51 +714,35 @@ final class NetSession {
             }
         }
 
+        let index = id.flatMap { id in checkIns.firstIndex { $0.id == id } }
         // Editing a row must not silently un-tick an announcement already read.
-        let alreadyRead = id.flatMap { existing in
-            checkIns.first(where: { $0.id == existing })?.announcementCompleted
-        } ?? false
-
+        let alreadyRead = index.map { checkIns[$0].announcementCompleted } ?? false
         let checkIn = CheckIn(
-            id: id ?? UUID(), callSign: entry.callSign, name: entry.name,
-            nickname: entry.nickname, city: entry.city, county: entry.county,
-            state: entry.state, persistentNotes: entry.persistentNotes,
-            temporaryNotes: temporaryNotes.trimmingCharacters(in: .whitespacesAndNewlines),
-            hasAnnouncement: hasAnnouncement,
-            announcementCompleted: hasAnnouncement && alreadyRead)
+            id: id ?? UUID(), callSign: call, firstName: entry.firstName, lastName: entry.lastName,
+            nickname: entry.nickname, city: entry.city, county: entry.county, state: entry.state,
+            notes: entry.notes, hasAnnouncement: row.hasAnnouncement,
+            announcementCompleted: row.hasAnnouncement && alreadyRead)
 
-        if let id, let index = checkIns.firstIndex(where: { $0.id == id }) {
+        if let index {
             let previous = checkIns[index].callSign
             checkIns[index] = checkIn
-            append(log: previous == entry.callSign
-                   ? "Edited \(checkIn.logLine)"
-                   : "Edited \(previous) → \(checkIn.logLine)")
+            append(log: previous == call ? "Edited \(checkIn.logLine)" : "Edited \(previous) → \(checkIn.logLine)")
         } else {
             checkIns.append(checkIn)
             append(log: checkIn.logLine)
         }
 
-        if isReceivingStation {
-            receivingStation = entry.callSign
+        if row.isReceivingStation {
+            receivingStation = call
             receivingNickname = entry.nickname
-            append(log: "NTS receiving station set to \(entry.callSign).")
-        } else if id != nil,
-                  receivingStation.caseInsensitiveCompare(entry.callSign) == .orderedSame {
-            // The editor shows the box ticked for the receiving station's own
-            // row, so unticking it there must actually un-set it.
+            append(log: "NTS receiving station set to \(call).")
+        } else if index != nil, isReceivingStation(call) {
+            // The box is shown ticked for the receiving station's own row, so
+            // unticking it there must actually un-set it.
             receivingStation = ""
             receivingNickname = ""
-            append(log: "\(entry.callSign) is no longer the NTS receiving station.")
+            append(log: "\(call) is no longer the NTS receiving station.")
         }
-
-        if !keepEditorOpen { editorTarget = nil }
-        return true
-    }
-
-    /// Log a break and close the entry window.
-    func logBreakFromEditor() {
-        logBreak()
-        editorTarget = nil
     }
 
     func deleteCheckIns(ids: Set<UUID>) {
@@ -1069,7 +873,7 @@ final class NetSession {
               + "number. Your operator directory is stored separately and will not be "
               + "affected. This cannot be undone."
             : "This permanently deletes every saved operator, including nicknames and "
-              + "persistent notes. Your report log is stored separately and will not be "
+              + "notes. Your report log is stored separately and will not be "
               + "affected. This cannot be undone."
         alert.addButton(withTitle: "Back Up, then Erase")
         alert.addButton(withTitle: "Erase Without Backup")
@@ -1112,6 +916,12 @@ final class NetSession {
 
     func generateReport() async {
         guard !isGeneratingReport else { return }
+        guard batch.entered.isEmpty else {
+            errorMessage = "Some check-ins haven't been submitted yet. Submit or remove them first, "
+                + "so the report is complete."
+            takeBreak()
+            return
+        }
         if let last = lastResult, reportStillStands(last) {
             errorMessage = "Nothing has changed since message #\(last.messageNumber) was saved, "
                 + "so no new report was made."
@@ -1240,7 +1050,8 @@ final class NetSession {
     /// added after Generate Report used to be silently discarded on quit,
     /// because one report had already been made.
     var hasUnsavedNet: Bool {
-        netStarted && !checkIns.isEmpty && currentFingerprint != reportedFingerprint
+        netStarted && (batch.waitingCount > 0
+                       || !checkIns.isEmpty && currentFingerprint != reportedFingerprint)
     }
 
     /// Write both PDFs for an in-progress net before it is thrown away — on
@@ -1256,6 +1067,9 @@ final class NetSession {
         // Re-checked here, not just when the dialog opened: a Generate Report
         // already in flight can finish while the quit dialog is up.
         guard hasUnsavedNet else { return true }
+        // Taken down but not submitted is still checked in. Saved as they stand:
+        // there is no waiting for a lookup here.
+        logBatch()
         let receiver = receivingStation.trimmingCharacters(in: .whitespaces).uppercased()
         let receivingRecord = userDatabase.find(callSign: receiver)?.record
 
@@ -1292,12 +1106,13 @@ final class NetSession {
 
     /// How the unsaved work is described in the quit and New Net prompts.
     var unsavedNetSummary: String {
-        let n = totalCheckins
-        let count = "\(n) check-in\(n == 1 ? "" : "s")"
-        return lastResult == nil
-            ? "A net is in progress with \(count) and no report generated yet."
-            : "The net has changed since message #\(lastResult!.messageNumber) was saved "
-              + "(\(count) now)."
+        let n = totalCheckins, waiting = batch.waitingCount
+        var count = "\(n) check-in\(n == 1 ? "" : "s")"
+        if waiting > 0 { count += " and \(waiting) more not yet submitted" }
+        guard let last = lastResult else {
+            return "A net is in progress with \(count). No report has been generated yet."
+        }
+        return "The net has changed since message #\(last.messageNumber) was saved: it now has \(count)."
     }
 
     /// File ▸ New Net. Clearing a net is as final as quitting, so it asks the
@@ -1330,7 +1145,9 @@ final class NetSession {
         operatorRecord = nil
         netStarted = false
         checkIns = []
-        editorTarget = nil
+        batch.clear()
+        checkInPage = nil
+        edit = nil
         receivingStation = ""
         receivingNickname = ""
         trafficMessages = 1

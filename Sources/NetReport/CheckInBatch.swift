@@ -1,0 +1,359 @@
+//
+// Net Report - a macOS application for running a local amateur radio net.
+// Copyright (C) 2026  kidvelvet (W7SKW)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
+
+import Foundation
+import Observation
+import NetReportKit
+
+/// The rows of the check-in spreadsheet: call signs being taken down but not
+/// yet submitted to the net.
+///
+/// Typing a call sign fills in the rest of its row — from the operator directory
+/// at once, or from QRZ after a pause when the directory doesn't know it.
+@MainActor
+@Observable
+final class CheckInBatch {
+
+    /// The columns to the right of the call sign, in the order they appear.
+    enum Field: CaseIterable {
+        case firstName, nickname, lastName, city, county, state, notes
+
+        var keyPath: WritableKeyPath<Row, String> {
+            switch self {
+            case .firstName: return \.firstName
+            case .nickname:  return \.nickname
+            case .lastName:  return \.lastName
+            case .city:      return \.city
+            case .county:    return \.county
+            case .state:     return \.state
+            case .notes:     return \.notes
+            }
+        }
+
+        /// Looked up by call sign, as opposed to the operator's own nickname
+        /// for them and notes about them.
+        var isFromRecord: Bool { self != .nickname && self != .notes }
+    }
+
+    /// Where a row's details stand.
+    enum Lookup: Equatable {
+        case none
+        case searching
+        case local
+        case qrz
+        case notFound(String)
+        /// Opened from a check-in already logged; nothing to look up unless the
+        /// call sign is changed.
+        case logged
+    }
+
+    struct Row: Identifiable, Equatable {
+        let id = UUID()
+        var isReceivingStation = false
+        var hasAnnouncement = false
+        /// As typed. `normalizedCall` is how it is looked up and saved.
+        fileprivate(set) var callSign = ""
+        fileprivate(set) var lookup = Lookup.none
+
+        fileprivate(set) var firstName = ""
+        fileprivate(set) var nickname = ""
+        fileprivate(set) var lastName = ""
+        fileprivate(set) var city = ""
+        fileprivate(set) var county = ""
+        fileprivate(set) var state = ""
+        fileprivate(set) var notes = ""
+
+        /// Not a column, but the NTS form wants it, so it is kept for the
+        /// directory when the lookup supplied one.
+        fileprivate(set) var street = ""
+
+        /// Cells typed by hand, which a lookup must leave alone.
+        private var typed: Set<Field> = []
+        /// What the last lookup filled in, by column.
+        private var filled: [Field: String] = [:]
+        /// A logged check-in keeps its details until something better turns up:
+        /// changing its call sign may only be correcting a typing mistake.
+        private var keepsDetails = false
+
+        init() {}
+
+        /// A row for changing a check-in that has already been logged.
+        init(editing checkIn: CheckIn, isReceivingStation: Bool) {
+            self.isReceivingStation = isReceivingStation
+            hasAnnouncement = checkIn.hasAnnouncement
+            callSign = checkIn.callSign
+            lookup = .logged
+            keepsDetails = true
+            put(CheckInBatch.values(of: UserEntry(checkIn: checkIn)))
+        }
+
+        var normalizedCall: String { callSign.trimmingCharacters(in: .whitespaces).uppercased() }
+
+        var isBlank: Bool {
+            normalizedCall.isEmpty && !isReceivingStation && !hasAnnouncement
+                && Field.allCases.allSatisfy { self[keyPath: $0.keyPath].trimmingCharacters(in: .whitespaces).isEmpty }
+        }
+
+        fileprivate mutating func type(_ value: String, in field: Field) {
+            self[keyPath: field.keyPath] = value
+            typed.insert(field)
+        }
+
+        /// Change the call sign. Returns true when it is now a different one, so
+        /// what was filled in for the old one no longer applies.
+        fileprivate mutating func retypeCallSign(_ value: String) -> Bool {
+            let old = normalizedCall
+            callSign = value
+            guard normalizedCall != old else { return false }
+            // The new call sign's own name and place should replace what is
+            // here, even if it was typed; a nickname or notes typed for this
+            // person still stand.
+            typed = typed.filter { !$0.isFromRecord }
+            if !keepsDetails { takeOutFilled() }
+            lookup = .none
+            return true
+        }
+
+        /// Fill in what a lookup found, replacing whatever the last one did.
+        fileprivate mutating func fill(from entry: UserEntry) {
+            takeOutFilled()
+            keepsDetails = false
+            put(CheckInBatch.values(of: entry))
+            street = entry.street.meaningful ?? ""
+        }
+
+        /// Let a lookup the operator asked for replace even a typed name and
+        /// place. Nickname and notes are never QRZ's to change.
+        fileprivate mutating func releaseRecordFields() {
+            typed = typed.filter { !$0.isFromRecord }
+        }
+
+        private mutating func put(_ values: [Field: String]) {
+            for (field, value) in values where !typed.contains(field) {
+                self[keyPath: field.keyPath] = value
+                filled[field] = value
+            }
+        }
+
+        private mutating func takeOutFilled() {
+            for (field, value) in filled where !typed.contains(field) && self[keyPath: field.keyPath] == value {
+                self[keyPath: field.keyPath] = ""
+            }
+            filled = [:]
+            street = ""
+        }
+    }
+
+    /// The cells an entry has something for.
+    private nonisolated static func values(of entry: UserEntry) -> [Field: String] {
+        let name = entry.splitName
+        let all: [Field: String] = [
+            .firstName: name.first, .nickname: entry.nickname, .lastName: name.last,
+            .city: entry.city, .county: entry.county, .state: entry.state, .notes: entry.notes,
+        ]
+        return all.compactMapValues(\.meaningful)
+    }
+
+    /// The outcome of asking QRZ about a call sign.
+    enum QRZAnswer: Equatable {
+        case found(HamRecord)
+        case miss(String)
+    }
+
+    private(set) var rows: [Row] = []
+    /// The check-in being changed, when this is one row opened for editing.
+    let editing: CheckIn.ID?
+
+    private let directory: (String) -> UserEntry?
+    private let qrz: (String) async -> QRZAnswer
+    private let pause: Duration
+
+    @ObservationIgnored private var lookups: [Row.ID: Task<Void, Never>] = [:]
+    /// QRZ answers already received, so retyping or correcting a call sign
+    /// doesn't ask twice.
+    @ObservationIgnored private var found: [String: HamRecord] = [:]
+
+    /// How many rows the spreadsheet shows before anything is typed.
+    private static let minimumRows = 8
+
+    /// `pause` is how long typing must stop before QRZ is asked: long enough
+    /// not to look up every prefix of a call sign on the way to the whole of it.
+    init(directory: @escaping (String) -> UserEntry?,
+         qrz: @escaping (String) async -> QRZAnswer,
+         editing row: (id: CheckIn.ID, row: Row)? = nil,
+         pause: Duration = .milliseconds(600)) {
+        self.directory = directory
+        self.qrz = qrz
+        self.pause = pause
+        editing = row?.id
+        if let row { rows = [row.row] }
+        addBlankRows()
+    }
+
+    // MARK: Reading
+
+    /// The rows with anything in them.
+    var entered: [Row] { rows.filter { !$0.isBlank } }
+
+    /// Rows that can be submitted: those with a call sign.
+    var waitingCount: Int { rows.count { !$0.normalizedCall.isEmpty } }
+
+    /// The first row that has details but no call sign to file them under, as
+    /// its number in the spreadsheet.
+    var rowMissingCallSign: Int? {
+        rows.firstIndex { !$0.isBlank && $0.normalizedCall.isEmpty }.map { $0 + 1 }
+    }
+
+    /// True when an earlier row already has this call sign.
+    func isRepeat(_ row: Row) -> Bool {
+        let call = row.normalizedCall
+        return !call.isEmpty && rows.first { $0.normalizedCall == call }?.id != row.id
+    }
+
+    // MARK: Typing
+
+    func type(_ value: String, in field: Field, of id: Row.ID) {
+        guard let i = index(id) else { return }
+        rows[i].type(value, in: field)
+        addBlankRows()
+    }
+
+    func typeCallSign(_ value: String, of id: Row.ID) {
+        guard let i = index(id), rows[i].retypeCallSign(value) else { return }
+        addBlankRows()
+        lookups.removeValue(forKey: id)?.cancel()
+
+        let call = rows[i].normalizedCall
+        guard !call.isEmpty else { return }
+        if fillFromDirectory(i) { return }
+        guard Self.looksLikeCallSign(call) else { return }
+        lookups[id] = Task { [pause] in
+            try? await Task.sleep(for: pause)
+            guard !Task.isCancelled else { return }
+            await askQRZ(about: call, for: id)
+        }
+    }
+
+    /// Only one station receives the NTS form, so ticking one unticks the rest.
+    func setReceivingStation(_ on: Bool, of id: Row.ID) {
+        for i in rows.indices { rows[i].isReceivingStation = on && rows[i].id == id }
+        addBlankRows()
+    }
+
+    func setAnnouncement(_ on: Bool, of id: Row.ID) {
+        guard let i = index(id) else { return }
+        rows[i].hasAnnouncement = on
+        addBlankRows()
+    }
+
+    func remove(_ id: Row.ID) {
+        lookups.removeValue(forKey: id)?.cancel()
+        rows.removeAll { $0.id == id }
+        addBlankRows()
+    }
+
+    func clear() {
+        lookups.values.forEach { $0.cancel() }
+        lookups = [:]
+        rows = []
+        addBlankRows()
+    }
+
+    // MARK: Looking up
+
+    /// Ask QRZ again, even about a station the directory knows.
+    func refreshFromQRZ(_ id: Row.ID) {
+        guard let i = index(id), !rows[i].normalizedCall.isEmpty else { return }
+        let call = rows[i].normalizedCall
+        rows[i].releaseRecordFields()
+        found[call] = nil
+        lookups.removeValue(forKey: id)?.cancel()
+        lookups[id] = Task { await askQRZ(about: call, for: id) }
+    }
+
+    /// Wait until every row has had its lookup, starting any that are still
+    /// waiting for a pause in the typing.
+    func finishLookups() async {
+        for i in rows.indices where rows[i].lookup == .none && !rows[i].normalizedCall.isEmpty {
+            let id = rows[i].id, call = rows[i].normalizedCall
+            lookups.removeValue(forKey: id)?.cancel()
+            if fillFromDirectory(i) { continue }
+            lookups[id] = Task { await askQRZ(about: call, for: id) }
+        }
+        for lookup in lookups.values { await lookup.value }
+    }
+
+    /// Fill a row from the operator directory. False when QRZ should be asked as
+    /// well: the directory doesn't have the station, or has only a nickname or
+    /// notes for it.
+    private func fillFromDirectory(_ i: Int) -> Bool {
+        guard let entry = directory(rows[i].normalizedCall) else { return false }
+        rows[i].fill(from: entry)
+        guard entry.hasStationDetails else { return false }
+        rows[i].lookup = .local
+        return true
+    }
+
+    private func askQRZ(about call: String, for id: Row.ID) async {
+        guard let i = index(id), rows[i].normalizedCall == call else { return }
+        rows[i].lookup = .searching
+        let answer: QRZAnswer
+        if let known = found[call] { answer = .found(known) } else { answer = await qrz(call) }
+        if case .found(let record) = answer { found[call] = record }
+
+        // The row may have been removed, or its call sign retyped, meanwhile.
+        guard let i = index(id), rows[i].normalizedCall == call, !Task.isCancelled else { return }
+        switch answer {
+        case .found(let record):
+            // QRZ knows nothing of nicknames and notes; those stay local.
+            let local = directory(call)
+            rows[i].fill(from: UserEntry(record: record, nickname: local?.nickname ?? "",
+                                         notes: local?.notes ?? ""))
+            rows[i].lookup = .qrz
+        case .miss(let why):
+            rows[i].lookup = .notFound(why)
+        }
+    }
+
+    /// Whether this could be a whole call sign: a prefix, a digit, and a suffix
+    /// of letters, with an optional portable designator either side. Keeps
+    /// half-typed ones from being sent to QRZ.
+    nonisolated static func looksLikeCallSign(_ call: String) -> Bool {
+        call.wholeMatch(of: #/([A-Z0-9]{1,4}/)?([A-Z]{1,2}|[0-9][A-Z]{1,2})[0-9]{1,4}[A-Z]{1,4}(/[A-Z0-9]{1,4})?/#) != nil
+    }
+
+    // MARK: Rows
+
+    private func index(_ id: Row.ID) -> Int? { rows.firstIndex { $0.id == id } }
+
+    /// Always leave an empty row to type into, as a spreadsheet does.
+    private func addBlankRows() {
+        guard editing == nil else { return }
+        while rows.count < Self.minimumRows || rows.last?.isBlank != true { rows.append(Row()) }
+    }
+}
+
+extension UserEntry {
+    /// The directory's view of a check-in.
+    init(checkIn: CheckIn) {
+        self.init(callSign: checkIn.callSign, name: checkIn.name,
+                  firstName: checkIn.firstName, lastName: checkIn.lastName,
+                  nickname: checkIn.nickname, city: checkIn.city, county: checkIn.county,
+                  state: checkIn.state, notes: checkIn.notes)
+    }
+}

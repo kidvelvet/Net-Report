@@ -117,20 +117,10 @@ private struct AnnouncementRow: View {
                         Text(place).font(.system(size: size)).foregroundStyle(.secondary)
                     }
                 }
-                if !checkIn.persistentNotes.isEmpty {
-                    Text("Notes: \(checkIn.persistentNotes)")
-                        .font(.system(size: size))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if !checkIn.temporaryNotes.isEmpty {
-                    Text("Tonight: \(checkIn.temporaryNotes)")
-                        .font(.system(size: size))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if checkIn.persistentNotes.isEmpty && checkIn.temporaryNotes.isEmpty {
-                    Text("(no notes recorded)")
-                        .font(.system(size: size)).foregroundStyle(.secondary)
-                }
+                Text(checkIn.notes.isEmpty ? "(no notes recorded)" : "Notes: \(checkIn.notes)")
+                    .font(.system(size: size))
+                    .foregroundStyle(checkIn.notes.isEmpty ? .secondary : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .textSelection(.enabled)
             // Completed items stay in place but recede, so the remaining ones

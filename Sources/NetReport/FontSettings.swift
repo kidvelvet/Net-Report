@@ -21,8 +21,8 @@ import Observation
 
 /// Per-box UI font sizes, adjustable at runtime and persisted across launches.
 ///
-/// Each on-screen box (operator bar, check-in entry, check-in table, NTS report
-/// panel, activity log) carries its own size so they can be tuned independently
+/// Each on-screen box (operator bar, check-in entry, spreadsheet and break
+/// summary, check-in table, NTS report panel, activity log) carries its own size so they can be tuned independently
 /// for readability. Values are stored in `UserDefaults` under a single key.
 @MainActor
 @Observable
@@ -31,6 +31,8 @@ final class FontSettings {
     enum Box: String, CaseIterable, Identifiable {
         case operatorBar
         case checkInEntry
+        case checkInSheet
+        case breakSummary
         case checkInTable
         case reportPanel
         case activityLog
@@ -41,6 +43,8 @@ final class FontSettings {
             switch self {
             case .operatorBar:  return "Net Control bar"
             case .checkInEntry: return "Add Check-in"
+            case .checkInSheet: return "Check-in spreadsheet"
+            case .breakSummary: return "Break summary"
             case .checkInTable: return "Check-ins table"
             case .reportPanel:  return "NTS Report panel"
             case .activityLog:  return "Activity log"
@@ -51,6 +55,8 @@ final class FontSettings {
             switch self {
             case .operatorBar:  return 13
             case .checkInEntry: return 13
+            case .checkInSheet: return 13
+            case .breakSummary: return 16      // read aloud from, so larger
             case .checkInTable: return 13
             case .reportPanel:  return 12
             case .activityLog:  return 11

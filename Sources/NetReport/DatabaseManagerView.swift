@@ -86,7 +86,7 @@ struct DatabaseManagerView: View {
             }
             Button("Cancel", role: .cancel) { pendingOperatorDelete = nil }
         } message: {
-            Text("This removes their saved nickname and persistent notes. It does not "
+            Text("This removes their saved nickname and notes. It does not "
                  + "affect tonight's check-in list.")
         }
         .confirmationDialog(
@@ -120,7 +120,7 @@ struct DatabaseManagerView: View {
             TableColumn("City", value: \.city)
             TableColumn("County", value: \.county)
             TableColumn("State", value: \.state).width(min: 44, ideal: 50)
-            TableColumn("Persistent Notes", value: \.persistentNotes)
+            TableColumn("Notes", value: \.notes)
             TableColumn("Updated", value: \.updatedAt).width(min: 110, ideal: 130)
         }
         .contextMenu(forSelectionType: UserEntry.ID.self) { ids in
@@ -216,15 +216,12 @@ private struct OperatorEditorView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
-                    Text("Name")
-                    TextField("Full name", text: $entry.name).textFieldStyle(.roundedBorder)
+                    Text("First name")
+                    TextField("First name", text: $entry.firstName).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
-                    Text("First / Last")
-                    HStack {
-                        TextField("First", text: $entry.firstName).textFieldStyle(.roundedBorder)
-                        TextField("Last", text: $entry.lastName).textFieldStyle(.roundedBorder)
-                    }
+                    Text("Last name")
+                    TextField("Last name", text: $entry.lastName).textFieldStyle(.roundedBorder)
                 }
                 GridRow {
                     Text("Nickname")
@@ -248,8 +245,8 @@ private struct OperatorEditorView: View {
                         .textFieldStyle(.roundedBorder).frame(width: 90)
                 }
                 GridRow(alignment: .top) {
-                    Text("Persistent Notes")
-                    TextEditor(text: $entry.persistentNotes)
+                    Text("Notes")
+                    TextEditor(text: $entry.notes)
                         .font(.body)
                         .frame(height: 60)
                         .overlay(RoundedRectangle(cornerRadius: 5)
@@ -265,12 +262,17 @@ private struct OperatorEditorView: View {
             HStack {
                 Button("Cancel") { onCancel() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Save") { onSave(entry) }
+                Button("Save") {
+                    entry.name = .fullName(entry.firstName, entry.lastName)
+                    onSave(entry)
+                }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 470)
+        // Entries made by hand or from a CSV may only have the name as a whole.
+        .onAppear { (entry.firstName, entry.lastName) = entry.splitName }
     }
 }
