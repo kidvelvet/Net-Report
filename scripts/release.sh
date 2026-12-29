@@ -127,6 +127,11 @@ while IFS= read -r line; do ok "${line#*✔ }"; done <<< "$SUMMARIES"
 say "Building the disk image"
 VERSION="$VERSION" bash "$PROJ/scripts/build-dmg.sh" >/dev/null
 [ -f "$DMG" ] || die "expected image not found at $DMG"
+# Paths on the Mac it was built on have no business in a public download.
+if grep -qaF "$HOME" "$PROJ/dist/NetReport.app/Contents/MacOS/NetReport"; then
+    die "the app contains paths from this Mac ($HOME) — see the strip step in build-app.sh"
+fi
+ok "no paths from this Mac in the app"
 SHA="$(shasum -a 256 "$DMG" | awk '{print $1}')"
 ok "$(basename "$DMG") ($(du -h "$DMG" | awk '{print $1}'))"
 ok "sha256 $SHA"

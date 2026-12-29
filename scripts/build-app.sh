@@ -46,6 +46,9 @@ echo "== 2/4 assemble bundle =="
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/NetReport"
+# Leave out the debug map: it lists every source file by its path on this Mac,
+# account name included. Function names stay, so crash reports can still be read.
+strip -S "$APP/Contents/MacOS/NetReport"
 cp "$PROJ/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"   # drawn by scripts/make-icon.swift
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
