@@ -18,9 +18,8 @@
 
 import SwiftUI
 
-/// Confirms before the app quits. Check-ins live in memory until a report is
-/// generated, so quitting mid-net would silently discard them — the prompt says
-/// so explicitly in that case.
+/// Confirms before the app quits. Check-ins live in memory until the net is
+/// closed, so quitting mid-net offers to close it first.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Set by the app at launch so the prompt can describe what's at stake.
@@ -45,33 +44,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let alert = NSAlert()
-        alert.messageText = "Quit Net Report?"
-
-        // A net with check-ins and no report yet is the only case where
-        // quitting loses work, so that is the only case that offers to save.
+        // A net that hasn't been closed, or has changed since, is the only case
+        // where quitting loses work.
         if let session = Self.session, session.hasUnsavedNet {
+            let question = session.quitQuestion
+            let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.informativeText = session.unsavedNetSummary + " Saving writes both the "
-                + "check-in list and the net report before quitting; the check-in list is "
-                + "otherwise discarded."
-            alert.addButton(withTitle: "Save Reports & Quit")
-            alert.addButton(withTitle: "Discard & Quit")
+            alert.messageText = question.title
+            alert.informativeText = question.details
+            alert.addButton(withTitle: "Close Net First")
+            alert.addButton(withTitle: "Quit Without Saving").hasDestructiveAction = true
             alert.addButton(withTitle: "Cancel")
-
             switch alert.runModal() {
             case .alertFirstButtonReturn:
-                // Don't quit on a failed save, or the work is lost anyway —
-                // the session surfaces why.
-                guard let numbering = session.askNumbering() else { return .terminateCancel }
-                return session.saveUnsavedReports(numbering: numbering) ? .terminateNow : .terminateCancel
+                // Closing has questions of its own, and may wait on QRZ. The
+                // session quits again when it is done.
+                session.closeNetThenQuit()
+                return .terminateCancel
             case .alertSecondButtonReturn:
                 return .terminateNow
             default:
                 return .terminateCancel
             }
         }
+        // Quitting was the point of closing the net, so don't ask twice.
+        if Self.session?.closedToQuit == true { return .terminateNow }
 
+        let alert = NSAlert()
+        alert.messageText = "Quit Net Report?"
         if let session = Self.session, session.netStarted, session.totalCheckins > 0 {
             let n = session.totalCheckins
             alert.alertStyle = .informational

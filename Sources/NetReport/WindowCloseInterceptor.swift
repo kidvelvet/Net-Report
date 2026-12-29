@@ -42,7 +42,14 @@ struct WindowCloseInterceptor: NSViewRepresentable {
         // stay valid outside this call, and holding it would drag the whole
         // environment along with it.
         let proxy = context.coordinator
-        view.onAttach = { window in
+        view.onUpdate = { window in
+            // A sheet turns off Quit, and the check-in window is one: it is up
+            // for most of a net. A notice on a sheet is another.
+            var sheet = window.attachedSheet
+            while let each = sheet {
+                each.preventsApplicationTerminationWhenModal = false
+                sheet = each.attachedSheet
+            }
             // Keep whatever delegate SwiftUI installed and forward everything
             // except the one method we care about.
             guard window.delegate !== proxy else { return }
@@ -64,13 +71,40 @@ struct WindowCloseInterceptor: NSViewRepresentable {
     }
 }
 
-/// A view whose only job is to tell us which window it landed in.
+/// A view whose only job is to tell us which window it landed in, then and at
+/// each of that window's updates.
+///
+/// Once is not enough: SwiftUI installs its own delegate after this view
+/// arrives, which silently put the close button back to hiding the window. An
+/// update follows every event, so ours is back before the next click.
 private final class WindowAttachingView: NSView {
-    var onAttach: ((NSWindow) -> Void)?
+    var onUpdate: ((NSWindow) -> Void)?
+    private var clicks: Any?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let window { onAttach?(window) }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didUpdateNotification, object: nil)
+        if let clicks { NSEvent.removeMonitor(clicks) }
+        clicks = nil
+        guard let window else { return }
+        onUpdate?(window)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: window)
+        // macOS greys the close button out while a sheet is up, and won't have
+        // it enabled, so a click there is acted on here instead.
+        clicks = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak window] event in
+            guard let window, event.window === window, window.attachedSheet != nil,
+                  let button = window.standardWindowButton(.closeButton),
+                  button.bounds.contains(button.convert(event.locationInWindow, from: nil)) else { return event }
+            // Not from inside the click: quitting may put a question up. The
+            // click is still passed on, or macOS ignores the button's next one.
+            NSApplication.shared.perform(#selector(NSApplication.terminate), with: nil, afterDelay: 0)
+            return event
+        }
+    }
+
+    @objc private func windowDidUpdate(_ notification: Notification) {
+        if let window { onUpdate?(window) }
     }
 }
 

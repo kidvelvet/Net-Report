@@ -25,11 +25,10 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
   spreadsheet for the next round; **Submit and Close** goes back to the main
   screen. Nobody joins the net before that, and closing the window keeps what was
   typed.
-- **Traffic counter** — count traffic as it is passed, on the main screen or in
-  the check-in window. **Close Net…** asks how many additional pieces were passed,
-  starting from that count, before anything is printed. The net report itself is
-  one, so with nothing else passed the NTS form shows 1, and with two more it
-  shows 3.
+- **Traffic counter** — count traffic on the main screen as it is passed.
+  **Close Net…** asks how many additional pieces were passed, starting from that
+  count, before anything is printed. The net report itself is one, so with nothing
+  else passed the NTS form shows 1, and with two more it shows 3.
 - **Corrections** — the operator is seeded as the first check-in. **Right-click
   any row** in the check-in list to **Edit** it in the same cells, or **Delete**
   it; double-click also opens it.
@@ -39,10 +38,12 @@ CLI, with the interactive prompt loop replaced by a real macOS interface.
 - **NTS checkbox** — tick it on any check-in and that operator (only one can be)
   becomes the station receiving the NTS form; their call sign and nickname fill
   the report automatically.
-- **Nothing is lost on quit** — quitting with check-ins that aren't in a report
-  yet, submitted or not, offers **Save Reports & Quit**, which writes both PDFs first. The
-  check-in list lives only in memory until a report is generated, so this is the
-  one place work could otherwise disappear.
+- **Close the net before quitting** — the red close button quits the app, as
+  **Quit** does. If the net hasn't been closed, or has changed since, you are asked
+  first. **Close Net First** is the same as **Close Net…**: it saves the NTS form
+  and the check-in list, uses the next message number, and then quits. **Quit
+  Without Saving** keeps neither and leaves the message number for next time.
+  Details already saved in the operator directory stay there either way.
 - **Announcements** — tick **Announcement** on a row to flag a
   station with an announcement or QST. Flagged rows get a 📣 marker in the
   check-in table and a `★ ANNOUNCEMENT` marker in the activity log, and

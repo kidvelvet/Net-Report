@@ -17,7 +17,9 @@
 //
 
 import Testing
+import AppKit
 import Foundation
+import SwiftUI
 import NetReportKit
 @testable import NetReport
 
@@ -279,7 +281,7 @@ final class NetSessionTests {
         session.closeCheckIns()
         #expect(session.batch.waitingCount == 1)
         #expect(session.hasUnsavedNet)
-        #expect(session.saveUnsavedReports())            // quitting saves them too
+        #expect(session.saveUnsavedReports())            // as New Net does
         #expect(session.checkIns.last?.callSign == "K7ABC")
         #expect(session.batch.waitingCount == 0)
     }
@@ -313,7 +315,7 @@ final class NetSessionTests {
         }
     }
 
-    @Test func trafficCountedDuringTheNetIsUsedWhenSavingOnQuit() async {
+    @Test func trafficCountedDuringTheNetIsUsedWhenSavingForNewNet() async {
         let session = await runningNet()
         session.additionalTraffic += 1
         session.additionalTraffic += 1
@@ -626,6 +628,154 @@ final class NetSessionTests {
         await submit.value
         #expect(session.checkIns.isEmpty)
         #expect(session.log.isEmpty)
+    }
+
+    // MARK: Quitting
+
+    /// PDFs in the data folder, reports and backups alike.
+    private var savedPDFs: [String] {
+        let all = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)
+        return (all?.allObjects as? [URL] ?? []).filter { $0.pathExtension == "pdf" }.map(\.lastPathComponent)
+    }
+
+    private func countingQuits(_ session: NetSession) -> () -> Int {
+        let quits = Counter()
+        session.quit = { quits.count += 1 }
+        return { quits.count }
+    }
+    private final class Counter { var count = 0 }
+
+    @Test func closingFirstSavesTheReportsThenQuits() async {
+        let session = await runningNet()
+        let quits = countingQuits(session)
+        session.receivingStation = "W1AW"
+        session.presentAddCheckIn()                     // open but empty: must not hide the question
+        let number = session.nextMessageNumber
+        #expect(session.hasUnsavedNet)
+        #expect(session.quitQuestion.details.contains("message #\(number)"))
+        session.closeNetThenQuit()
+        #expect(session.isClosingNet && session.quitsAfterClosing && session.checkInPage == nil)
+        #expect(quits() == 0)                           // not before the reports are saved
+        await session.closeNet(additionalTraffic: 2)
+        #expect(quits() == 1)
+        #expect(!session.hasUnsavedNet)
+        #expect(session.nextMessageNumber == number + 1)
+        #expect(session.reportRows().map(\.trafficMessages) == [3])
+        #expect(savedPDFs.count == 2)
+    }
+
+    /// Asking is all that has happened when Quit Without Saving is chosen.
+    @Test func quittingWithoutSavingLeavesNothingBehind() async {
+        let session = await runningNet()
+        await checkIn("K7ABC", to: session)
+        type("K7DEF", in: session)
+        #expect(session.hasUnsavedNet)
+        let question = session.quitQuestion
+        #expect(question.details.contains("2 check-ins and 1 more not yet submitted"))
+        #expect(question.details.contains("#1 stays the next message number"))
+        #expect(savedPDFs.isEmpty)
+        let reopened = launched()
+        reopened.useDatabase(at: folder)
+        #expect(reopened.nextMessageNumber == 1)
+        #expect(reopened.reportCount == 0)
+    }
+
+    @Test func aClosedNetIsNotAskedAboutUntilItChanges() async {
+        let session = await runningNet()
+        session.receivingStation = "W1AW"
+        await session.closeNet(additionalTraffic: 0)
+        #expect(!session.hasUnsavedNet)
+        await checkIn("K7ABC", to: session)
+        #expect(session.hasUnsavedNet)
+        #expect(session.quitQuestion.details.contains("changed since message #1"))
+        #expect(session.quitQuestion.details.contains("keep #1 or use #2"))
+    }
+
+    /// Closing for its own sake afterwards must not quit the app.
+    @Test func quittingIsCalledOffWhenTheNetCannotBeClosedYet() async {
+        let session = await runningNet()
+        let quits = countingQuits(session)
+        session.closeNetThenQuit()                      // no receiving station
+        #expect(!session.isClosingNet && !session.quitsAfterClosing)
+        #expect(session.errorMessage?.contains("receiving") == true)
+        session.receivingStation = "W1AW"
+
+        type("K7ABC", in: session)
+        session.closeNetThenQuit()                      // someone not yet submitted
+        #expect(session.checkInPage == .summary && !session.quitsAfterClosing)
+        await session.submitCheckIns(thenClose: true)
+
+        session.presentEditCheckIn(id: session.checkIns[1].id)
+        session.closeNetThenQuit()                      // a check-in half changed
+        #expect(session.edit != nil && !session.isClosingNet && !session.quitsAfterClosing)
+        session.cancelEdit()
+
+        session.closeNetThenQuit()
+        session.cancelClosing()                         // thought better of it
+        session.presentCloseNet()
+        await session.closeNet(additionalTraffic: 0)
+        #expect(session.reportCount == 1)
+        #expect(quits() == 0)
+    }
+
+    @Test func aFailedSaveDoesNotQuit() async {
+        let session = await runningNet()
+        let quits = countingQuits(session)
+        session.receivingStation = "W1AW"
+        session.setNetReportsDirectory(URL(fileURLWithPath: "/dev/null/reports"))
+        session.closeNetThenQuit()
+        await session.closeNet(additionalTraffic: 0)
+        #expect(quits() == 0)
+        #expect(session.errorMessage?.contains("Failed") == true)
+        #expect(session.hasUnsavedNet && !session.quitsAfterClosing)
+        #expect(session.nextMessageNumber == 1)
+    }
+
+    /// Quitting while Close Net is still waiting on QRZ waits for that report
+    /// rather than making a second one.
+    @Test func quittingWhileTheNetIsClosingWaitsForIt() async throws {
+        let session = await runningNet()
+        let quits = countingQuits(session)
+        session.receivingStation = "W1AW"
+        FakeQRZ.holdLookups()
+        let closing = Task { await session.closeNet(additionalTraffic: 0) }
+        try await until { FakeQRZ.waitingCount == 1 }
+        session.closeNetThenQuit()
+        #expect(!session.isClosingNet && quits() == 0)
+        FakeQRZ.releaseLookups()
+        await closing.value
+        #expect(quits() == 1)
+        #expect(session.reportCount == 1)
+    }
+
+    /// SwiftUI installs its own delegate after ours, which left the red button
+    /// only hiding the window.
+    @Test func theCloseButtonStaysOursWhenSwiftUITakesTheWindowBack() {
+        final class Theirs: NSObject, NSWindowDelegate {}
+        let theirs = Theirs()
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 100),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Color.clear.background(WindowCloseInterceptor()))
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(window.delegate is CloseProxy)
+        window.delegate = theirs
+        window.update()
+        let proxy = window.delegate as? CloseProxy
+        #expect(proxy?.forwardee === theirs)
+
+        // Nor may a sheet, such as the check-in window, turn off quitting.
+        let sheet = NSWindow(contentRect: .init(x: 0, y: 0, width: 100, height: 50),
+                             styleMask: [.titled], backing: .buffered, defer: true)
+        sheet.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.orderBack(nil)                           // a sheet needs a window that is up
+        window.beginSheet(sheet) { _ in }
+        #expect(window.attachedSheet === sheet)
+        window.update()
+        #expect(!sheet.preventsApplicationTerminationWhenModal)
+        window.endSheet(sheet)
+        window.close()
     }
 
     // MARK: Choosing a database

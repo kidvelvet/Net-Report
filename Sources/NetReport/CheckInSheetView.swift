@@ -66,8 +66,6 @@ struct CheckInSheetView: View {
                         .help("Close this window. What you have typed is kept for when you reopen it.")
                 }
                 Spacer()
-                TrafficCounter()
-                Spacer()
                 if session.isSubmitting { ProgressView().controlSize(.small) }
                 if isSummary {
                     Button("Submit and Close") { Task { await session.submitCheckIns(thenClose: true) } }

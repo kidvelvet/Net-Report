@@ -635,22 +635,19 @@ private struct CheckInTable: View {
 
 // MARK: - Traffic and closing the net
 
-/// Counts traffic as it is passed. Shown in the check-in window as well as on
-/// the main screen, since either may be up when it happens.
-struct TrafficCounter: View {
+/// Counts traffic as it is passed, on the main screen.
+private struct TrafficCounter: View {
     @Environment(NetSession.self) private var session
-    /// Label at one side and count at the other, as the report panel's rows are.
-    var spread = false
 
     var body: some View {
         @Bindable var session = session
         HStack {
             Text("Additional traffic")
-            if spread { Spacer() }
+            Spacer()
             Stepper(value: $session.additionalTraffic, in: NetSession.trafficRange) {
                 Text("\(session.additionalTraffic)").monospacedDigit()
             }
-            .frame(width: spread ? 120 : nil)
+            .frame(width: 120)
             .accessibilityLabel("Additional traffic")
         }
         .help("Pieces of traffic passed during the net, besides the net report itself")
@@ -715,7 +712,7 @@ private struct CloseNetView: View {
                 Button("Cancel") { session.cancelClosing() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Create Reports") {
+                Button(session.quitsAfterClosing ? "Create Reports and Quit" : "Create Reports") {
                     if let additional { Task { await session.closeNet(additionalTraffic: additional, numbering: numbering) } }
                 }
                 .buttonStyle(.borderedProminent)
@@ -773,7 +770,7 @@ private struct ReportPanel: View {
                     .font(.system(size: max(size - 2, 8)))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                TrafficCounter(spread: true)
+                TrafficCounter()
                 Text("The form will show \(session.trafficTotal): these, plus the net report itself.")
                     .font(.system(size: max(size - 2, 8)))
                     .foregroundStyle(.secondary)
