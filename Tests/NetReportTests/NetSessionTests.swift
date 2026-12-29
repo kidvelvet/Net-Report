@@ -1187,6 +1187,7 @@ final class NetSessionTests {
         grid.typeCallSign("K7ABC", of: grid.rows[0].id)
         grid.refreshFromQRZ(grid.rows[0].id)
         await grid.pendingLookups()
+        #expect(grid.rows[0].lastName == "Baker" && grid.rows[0].city == "Salem")     // shown as it will be saved
         grid.type("Annie", in: .firstName, of: grid.rows[0].id)
         // Typed before the call sign, and replaced by a name with no first half.
         grid.type("Bob", in: .firstName, of: grid.rows[1].id)
@@ -1195,6 +1196,23 @@ final class NetSessionTests {
         session.writeAdditions()
         #expect(stored("K7ABC", in: session)?.name == "Annie Baker")
         #expect(stored("K7CLB", in: session)?.name == "Salem Radio Club")
+    }
+
+    /// The rest of the name is still QRZ's to give only if none of it was typed.
+    @Test func aNameBeingTypedDuringARefreshIsNotMixed() async throws {
+        FakeQRZ.reset(["K7ABC": .init(first: "Carl", last: "Jones", city: "Bend", state: "OR")])
+        let session = await signedIn()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Dr. Ann Baker", firstName: "Ann", lastName: "Baker"))
+        for (field, text, name) in [(CheckInBatch.Field.firstName, "Annie", "Annie Baker"), (.notes, "Mobile", "Carl Jones")] {
+            FakeQRZ.holdLookups()
+            let refresh = Task { await session.refreshOperator("K7ABC") }
+            try await until { FakeQRZ.waitingCount == 1 }
+            session.holdOperatorEdit(text, in: .init(call: "K7ABC", field: field))
+            FakeQRZ.releaseLookups()
+            #expect(await refresh.value == nil)
+            session.commitOperatorEdits()
+            #expect(stored("K7ABC", in: session)?.name == name)
+        }
     }
 
     @Test func typingDuringARefreshWins() async throws {
@@ -1230,12 +1248,30 @@ final class NetSessionTests {
         let session = signedOut()
         session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker"))
         #expect(session.mayGiveUpOperatorDraft { _ in .cancel })
-        session.operatorDraft = UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Anne", lastName: "Baker", street: "1 Main St")
+        let opened = UserEntry(callSign: "K7ABC", name: "Ann Baker", firstName: "Ann", lastName: "Baker")
+        var edited = opened
+        (edited.firstName, edited.street) = ("Anne", "1 Main St")
+        session.operatorDraft = .init(original: opened, entry: edited)
         #expect(!session.mayGiveUpOperatorDraft { _ in .cancel })
         #expect(session.mayGiveUpOperatorDraft { _ in .discard })
         #expect(stored("K7ABC", in: session)?.street == "")
         #expect(session.mayGiveUpOperatorDraft { _ in .save })
         #expect(stored("K7ABC", in: session)?.street == "1 Main St" && stored("K7ABC", in: session)?.name == "Anne Baker")
+    }
+
+    /// A check-in, or Add Operators, can change someone while the editor is open.
+    @Test func theEditorSavesOnlyWhatWasChangedInIt() throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7ABC", name: "Ann Baker", city: "Salem", notes: "Old"))
+        let opened = try #require(session.operatorToEdit("K7ABC"))
+        session.additions.typeCallSign("K7ABC", of: session.additions.rows[0].id)
+        session.additions.type("Has generator", in: .notes, of: session.additions.rows[0].id)
+        session.writeAdditions()
+        var edited = opened
+        edited.city = "Bend"
+        session.saveOperator(NetSession.OperatorDraft(original: opened, entry: edited))
+        let saved = try #require(stored("K7ABC", in: session))
+        #expect([saved.name, saved.city, saved.notes] == ["Ann Baker", "Bend", "Has generator"])
     }
 
     /// Text that couldn't be saved is tried again, but not over something newer.

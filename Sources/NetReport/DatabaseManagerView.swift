@@ -69,13 +69,9 @@ struct DatabaseManagerView: View {
         .onChange(of: kind) { _, _ in reload() }
         .onChange(of: session.databaseRevision) { _, _ in reload() }
         .sheet(item: $editingOperator) { entry in
-            OperatorEditorView(entry: entry) { updated in
-                session.saveOperator(updated)
+            OperatorEditorView(entry: entry) { draft in
+                session.saveOperator(draft)
                 editingOperator = nil
-                // Patch the row in place rather than re-reading the table.
-                if let i = operators.firstIndex(where: { $0.id == updated.id }) {
-                    operators[i] = updated
-                }
             } onCancel: {
                 editingOperator = nil
             }
@@ -235,7 +231,7 @@ private struct OperatorEditorView: View {
     @State var entry: UserEntry
     /// As it was opened, to tell whether there is anything to lose.
     @State private var original: UserEntry?
-    let onSave: (UserEntry) -> Void
+    let onSave: (NetSession.OperatorDraft) -> Void
     let onCancel: () -> Void
 
     var body: some View {
@@ -291,8 +287,7 @@ private struct OperatorEditorView: View {
                 Button("Cancel") { onCancel() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Save") {
-                    entry.name = .fullName(entry.firstName, entry.lastName)
-                    onSave(entry)
+                    onSave(.init(original: original ?? entry, entry: entry))
                 }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
@@ -305,7 +300,9 @@ private struct OperatorEditorView: View {
             (entry.firstName, entry.lastName) = entry.splitName
             original = entry
         }
-        .onChange(of: entry) { session.operatorDraft = entry == original ? nil : entry }
+        .onChange(of: entry) {
+            session.operatorDraft = original.flatMap { $0 == entry ? nil : .init(original: $0, entry: entry) }
+        }
         .onDisappear { session.operatorDraft = nil }
     }
 }

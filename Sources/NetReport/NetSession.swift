@@ -1153,6 +1153,7 @@ final class NetSession {
         for (cell, text) in operatorEdits where cell.call == call {
             (entry.firstName, entry.lastName) = entry.splitName
             entry[keyPath: cell.field.entryKeyPath] = text
+            entry.name = .fullName(entry.firstName, entry.lastName)
         }
         return entry
     }
@@ -1173,11 +1174,12 @@ final class NetSession {
         case .found(var record):
             record.callSign = call          // see storeDirectoryInfo
             do {
+                commitOperatorEdits()
                 // Another database may have been opened, or the operator deleted.
                 guard directory === userDatabase,
                       let now = try directory.storedEntry(callSign: call) else { return nil }
                 // What was typed while QRZ was being asked is left alone.
-                if now.name != before.name { record.name = "" }
+                if now.splitName != before.splitName { record.name = "" }
                 if now.street != before.street { record.street = "" }
                 if now.city != before.city { record.city = "" }
                 if now.county != before.county { record.county = "" }
@@ -1193,11 +1195,33 @@ final class NetSession {
         }
     }
 
-    /// Save an edited directory entry (used by the database manager).
+    /// An operator as they were opened in Edit All Details, and as they are now.
+    struct OperatorDraft: Equatable {
+        let original: UserEntry
+        var entry: UserEntry
+    }
+
+    /// Save what was changed in Edit All Details, and only that: the rest may
+    /// have been changed somewhere else since it was opened.
+    @discardableResult
+    func saveOperator(_ draft: OperatorDraft) -> Bool {
+        commitOperatorEdits()
+        let (old, new) = (draft.original, draft.entry)
+        var entry = userDatabase.find(callSign: new.callSign) ?? new
+        if (new.firstName, new.lastName) != (old.firstName, old.lastName) {
+            (entry.firstName, entry.lastName) = (new.firstName, new.lastName)
+            entry.name = .fullName(new.firstName, new.lastName)
+        }
+        for part in [\UserEntry.nickname, \.street, \.city, \.county, \.state, \.notes] where new[keyPath: part] != old[keyPath: part] {
+            entry[keyPath: part] = new[keyPath: part]
+        }
+        return saveOperator(entry)
+    }
+
+    /// Save a whole directory entry.
     @discardableResult
     func saveOperator(_ entry: UserEntry) -> Bool {
         do {
-            commitOperatorEdits()
             try storeOperator(entry)
             // Anything typed for them that still couldn't be saved is older.
             dropOperatorEdits(for: entry.callSign)
@@ -1211,15 +1235,13 @@ final class NetSession {
 
     /// Changes made in Edit All Details and not saved yet, for quitting to ask
     /// about. Not observed: only that window shows them.
-    @ObservationIgnored var operatorDraft: UserEntry?
+    @ObservationIgnored var operatorDraft: OperatorDraft?
 
     /// Whether to go ahead and quit with those.
     func mayGiveUpOperatorDraft(ask: @MainActor (String) -> LeavingAnswer = NetSession.askAboutDraft) -> Bool {
-        guard var draft = operatorDraft else { return true }
-        switch ask(draft.callSign) {
-        case .save:
-            draft.name = .fullName(draft.firstName, draft.lastName)
-            return saveOperator(draft)
+        guard let draft = operatorDraft else { return true }
+        switch ask(draft.entry.callSign) {
+        case .save:    return saveOperator(draft)
         case .discard: return true
         case .cancel:  return false
         }

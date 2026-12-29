@@ -99,11 +99,14 @@ final class CheckInBatch {
         /// Not a column, but the NTS form wants it, so it is kept for the
         /// directory when the lookup supplied one.
         fileprivate(set) var street = ""
+        private var hasQRZStreet = false
 
         /// Cells typed by hand, which a lookup must leave alone.
         private var typed: Set<Field> = []
         /// What the last lookup filled in, by column.
         private var filled: [Field: String] = [:]
+        /// Which of those came from QRZ, as opposed to the directory.
+        private var fromQRZ: Set<Field> = []
         /// A logged check-in keeps its details until something better turns up:
         /// changing its call sign may only be correcting a typing mistake.
         private var keepsDetails = false
@@ -136,15 +139,14 @@ final class CheckInBatch {
                 // Text no lookup put there was typed, even if a change of call
                 // sign has since let lookups replace it.
                 let isTyped = typed.contains(field) || !value.isEmpty && value != filled[field]
-                let isFromQRZ = lookup == .qrz && field.isFromRecord && filled[field] != nil
-                if isTyped || isFromQRZ {
+                if isTyped || fromQRZ.contains(field) {
                     entry[keyPath: field.entryKeyPath] = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
             if (entry.firstName, entry.lastName) != known.splitName {
                 entry.name = .fullName(entry.firstName, entry.lastName)
             }
-            if lookup == .qrz, !street.isEmpty { entry.street = street }
+            if hasQRZStreet { entry.street = street }
             return entry
         }
 
@@ -184,13 +186,18 @@ final class CheckInBatch {
         fileprivate mutating func fill(from entry: UserEntry) {
             takeOutFilled()
             keepsDetails = false
-            var values = CheckInBatch.values(of: entry)
-            // A name comes whole: half of it with half of another is nobody's.
-            if values[.firstName] != nil || values[.lastName] != nil {
-                for half in [Field.firstName, .lastName] where values[half] == nil { values[half] = "" }
-            }
-            put(values)
+            put(CheckInBatch.values(of: entry))
             street = entry.street.meaningful ?? ""
+        }
+
+        /// The same with QRZ's answer. What QRZ doesn't have stays as it is in
+        /// the directory, so that the row shows what will be saved.
+        fileprivate mutating func fill(from record: HamRecord, over known: UserEntry?) {
+            let answer = UserEntry(record: record), values = CheckInBatch.values(of: answer)
+            fill(from: known ?? answer)
+            put(values)
+            fromQRZ = Set(values.keys)
+            if let newStreet = answer.street.meaningful { (street, hasQRZStreet) = (newStreet, true) }
         }
 
         /// Let a lookup the operator asked for replace even a typed name and
@@ -211,7 +218,8 @@ final class CheckInBatch {
                 self[keyPath: field.keyPath] = ""
             }
             filled = [:]
-            street = ""
+            fromQRZ = []
+            (street, hasQRZStreet) = ("", false)
         }
     }
 
@@ -222,7 +230,12 @@ final class CheckInBatch {
             .firstName: name.first, .nickname: entry.nickname, .lastName: name.last,
             .city: entry.city, .county: entry.county, .state: entry.state, .notes: entry.notes,
         ]
-        return all.compactMapValues(\.meaningful)
+        var values = all.compactMapValues(\.meaningful)
+        // A name comes whole: half of it with half of another is nobody's.
+        if values[.firstName] != nil || values[.lastName] != nil {
+            for half in [Field.firstName, .lastName] where values[half] == nil { values[half] = "" }
+        }
+        return values
     }
 
     /// The outcome of asking QRZ about a call sign.
@@ -395,10 +408,7 @@ final class CheckInBatch {
         guard let i = index(id), rows[i].normalizedCall == call, !Task.isCancelled else { return }
         switch answer {
         case .found(let record):
-            // QRZ knows nothing of nicknames and notes; those stay local.
-            let local = directory(call)
-            rows[i].fill(from: UserEntry(record: record, nickname: local?.nickname ?? "",
-                                         notes: local?.notes ?? ""))
+            rows[i].fill(from: record, over: directory(call))
             rows[i].lookup = .qrz
         case .miss(let why):
             rows[i].lookup = .notFound(why)
