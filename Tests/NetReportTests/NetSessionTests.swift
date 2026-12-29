@@ -1612,6 +1612,94 @@ final class CheckInBatchTests {
         #expect(edit.waitingCount == 1 && edit.enteredCount == 1)
     }
 
+    /// Whatever order things are done in, what was typed is never replaced
+    /// without being asked for, and what is shown is what is saved.
+    @Test func whatIsTypedIsKeptAndWhatIsShownIsSaved() async {
+        struct Dice: RandomNumberGenerator {
+            var state: UInt64
+            mutating func next() -> UInt64 {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                return z ^ (z >> 31)
+            }
+        }
+        typealias Field = CheckInBatch.Field
+        let calls = ["K7ABC", "K7DEF", "K7GHI"]
+
+        for seed in 1...3_000 as ClosedRange<UInt64> {
+            var dice = Dice(state: seed), steps: [String] = []
+            func chance(_ n: Int) -> Bool { Int.random(in: 0..<n, using: &dice) == 0 }
+            func text(_ from: String) -> String { chance(4) ? "" : from + String(Int.random(in: 1...3, using: &dice)) }
+            func person(_ from: String, _ call: String) -> UserEntry {
+                let (first, last) = (text(from + "F"), text(from + "L"))
+                return UserEntry(callSign: call, name: .fullName(first, last), firstName: first, lastName: last,
+                                 nickname: text(from + "N"), street: text(from + "S"), city: text(from + "C"),
+                                 county: text(from + "Y"), state: text(from + "T"), notes: text(from + "O"))
+            }
+            var known: [String: UserEntry] = [:]
+            for call in calls where !chance(3) { known[call] = person("d", call) }
+            let answers = Dictionary(uniqueKeysWithValues: calls.filter { _ in !chance(3) }.map { ($0, person("q", $0).record) })
+            let batch = CheckInBatch(directory: { known[$0] },
+                                     qrz: { call in await Task.yield(); return answers[call].map { .found($0) } ?? .miss("") },
+                                     pause: .zero)
+            let id = batch.rows[0].id
+            var mine: [Field: String] = [:]         // typed, and not since given up
+            var asked: [Field: String] = [:]        // what cells held when QRZ was asked again
+
+            for _ in 0..<Int.random(in: 3...12, using: &dice) {
+                switch Int.random(in: 0..<8, using: &dice) {
+                case 0...2:
+                    let field = Field.allCases.randomElement(using: &dice)!, value = text("t")
+                    steps.append("type \(field) \(value)")
+                    if batch.rows[0][keyPath: field.keyPath] != value { mine[field] = value }
+                    // Put back as it was, it is QRZ's to answer for again.
+                    if asked[field] == value { mine[field] = nil }
+                    batch.type(value, in: field, of: id)
+                case 3:
+                    let call = calls.randomElement(using: &dice)!
+                    steps.append("call \(call)")
+                    if batch.rows[0].normalizedCall != call { (mine, asked) = (mine.filter { !$0.key.isFromRecord }, [:]) }
+                    batch.typeCallSign(call, of: id)
+                case 4:
+                    steps.append("refresh")
+                    if !batch.rows[0].normalizedCall.isEmpty {
+                        mine = mine.filter { !$0.key.isFromRecord }
+                        for field in Field.allCases where field.isFromRecord { asked[field] = batch.rows[0][keyPath: field.keyPath] }
+                    }
+                    batch.refreshFromQRZ(id)
+                case 5:
+                    let call = calls.randomElement(using: &dice)!
+                    steps.append("directory changes \(call)")
+                    known[call] = person("n", call)
+                case 6:
+                    steps.append("shown again")
+                    batch.refillFromDirectory()
+                default:
+                    steps.append("wait")
+                    await batch.finishLookups()
+                    asked = [:]
+                }
+            }
+            await batch.finishLookups()
+            let story: Comment = "seed \(seed): \(steps.joined(separator: ", "))"
+            var row = batch.rows[0]
+            for (field, value) in mine { #expect(row[keyPath: field.keyPath] == value, story) }
+
+            guard let entry = known[row.normalizedCall] else { continue }
+            // The name saved is one of the two, never half of each.
+            let saved = row.updating(entry)
+            #expect((saved.firstName, saved.lastName) == (row.firstName, row.lastName) || saved.splitName == entry.splitName, story)
+            batch.refillFromDirectory()
+            row = batch.rows[0]
+            let final = row.updating(entry)
+            for field in Field.allCases where row.lookup == .local || row.lookup == .qrz {
+                #expect(row[keyPath: field.keyPath] == final[keyPath: field.entryKeyPath], "\(field), \(story)")
+            }
+        }
+    }
+
     @Test func caseAndSpacesDoNotMatter() {
         typeOut(" k7abc")
         #expect(batch.rows[0].callSign == " k7abc")          // not rewritten while typing
