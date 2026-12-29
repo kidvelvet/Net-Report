@@ -27,7 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A cell still being typed in hasn't been left, so hasn't been saved.
-        Self.session?.commitOperatorEdit()
+        // If it can't be, say so; quitting again goes ahead without it.
+        guard Self.session?.commitOperatorEdit() != false else { return .terminateCancel }
         if let session = Self.session, session.additions.waitingCount > 0 {
             let n = session.additions.waitingCount
             let alert = NSAlert()
@@ -38,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Discard")
             alert.addButton(withTitle: "Cancel")
             switch alert.runModal() {
-            case .alertFirstButtonReturn:  session.writeAdditions()
+            case .alertFirstButtonReturn:  guard session.writeAdditions() else { return .terminateCancel }
             case .alertSecondButtonReturn: session.additions.clear()
             default:                       return .terminateCancel
             }

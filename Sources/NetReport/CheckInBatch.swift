@@ -132,7 +132,9 @@ final class CheckInBatch {
 
         var isBlank: Bool {
             normalizedCall.isEmpty && !isReceivingStation && !hasAnnouncement
-                && Field.allCases.allSatisfy { self[keyPath: $0.keyPath].trimmingCharacters(in: .whitespaces).isEmpty }
+                && [firstName, nickname, lastName, city, county, state, notes].allSatisfy {
+                    $0.isEmpty || $0.trimmingCharacters(in: .whitespaces).isEmpty
+                }
         }
 
         fileprivate mutating func type(_ value: String, in field: Field) {
@@ -371,9 +373,12 @@ final class CheckInBatch {
     /// Whether this could be a whole call sign: a prefix, a digit, and a suffix
     /// of letters, with an optional portable designator either side. Keeps
     /// half-typed ones from being sent to QRZ.
-    nonisolated static func looksLikeCallSign(_ call: String) -> Bool {
-        call.wholeMatch(of: #/([A-Z0-9]{1,4}/)?([A-Z]{1,2}|[0-9][A-Z]{1,2})[0-9]{1,4}[A-Z]{1,4}(/[A-Z0-9]{1,4})?/#) != nil
+    static func looksLikeCallSign(_ call: String) -> Bool {
+        call.wholeMatch(of: callSignPattern) != nil
     }
+    /// Made once: it is compiled when first used, and asked at every keystroke.
+    private static let callSignPattern =
+        #/([A-Z0-9]{1,4}/)?([A-Z]{1,2}|[0-9][A-Z]{1,2})[0-9]{1,4}[A-Z]{1,4}(/[A-Z0-9]{1,4})?/#
 
     // MARK: Rows
 

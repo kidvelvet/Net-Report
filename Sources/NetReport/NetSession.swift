@@ -822,12 +822,13 @@ final class NetSession {
 
     // MARK: Logging
 
-    /// Save a row's details to the operator directory, and return them.
+    /// Save a row's details to the operator directory, and return them, and
+    /// whether that worked.
     ///
     /// A call sign nothing is known about is only written when that was the
     /// point (`evenIfBare`); a check-in alone doesn't put one in the directory.
     @discardableResult
-    private func saveDetails(of row: CheckInBatch.Row, evenIfBare: Bool = false) -> UserEntry {
+    private func saveDetails(of row: CheckInBatch.Row, evenIfBare: Bool = false) -> (entry: UserEntry, isSaved: Bool) {
         func cell(_ field: CheckInBatch.Field) -> String {
             row[keyPath: field.keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -844,16 +845,17 @@ final class NetSession {
                 try storeOperator(entry, isNew: known == nil)
             } catch {
                 errorMessage = "Could not save to the operator directory: \(error.localizedDescription)"
+                return (entry, false)
             }
         }
-        return entry
+        return (entry, true)
     }
 
     /// Add a row to the net, or replace a check-in with it, and save the
     /// operator's details to the directory.
     private func log(_ row: CheckInBatch.Row, replacing id: CheckIn.ID? = nil) {
         let call = row.normalizedCall
-        let entry = saveDetails(of: row)
+        let entry = saveDetails(of: row).entry
 
         let index = id.flatMap { id in checkIns.firstIndex { $0.id == id } }
         // Editing a row must not silently un-tick an announcement already read.
@@ -990,20 +992,29 @@ final class NetSession {
         let directory = userDatabase
         await additions.finishLookups()
         guard directory === userDatabase else { return "The database was changed. Check these, then save again." }
-        writeAdditions()
+        guard writeAdditions() else {
+            // Said beside the grid, so not in a notice on the main window too.
+            defer { errorMessage = nil }
+            return errorMessage
+        }
         return nil
     }
 
-    /// The same at once, as they stand, for quitting.
-    func writeAdditions() {
+    /// The same at once, as they stand, for quitting. When any can't be saved
+    /// they all stay in the grid, rather than be lost, and this is false.
+    @discardableResult
+    func writeAdditions() -> Bool {
         // The first of a repeated call sign wins, as in a net.
         let repeats = additions.repeats
-        saveTogether {
+        var areSaved = true
+        let areKept = saveTogether {
             for row in additions.rows where !row.normalizedCall.isEmpty && !repeats.contains(row.id) {
-                saveDetails(of: row, evenIfBare: true)
+                if !saveDetails(of: row, evenIfBare: true).isSaved { areSaved = false }
             }
         }
+        guard areSaved && areKept else { return false }
         additions.clear()
+        return true
     }
 
     /// One cell of the directory being typed in. Written when it is left rather
@@ -1016,20 +1027,24 @@ final class NetSession {
     }
 
     /// Save the cell being typed in, if there is one. Safe to call at any time.
-    func commitOperatorEdit() {
-        guard let edit = operatorEdit else { return }
+    /// False when it couldn't be saved.
+    @discardableResult
+    func commitOperatorEdit() -> Bool {
+        guard let edit = operatorEdit else { return true }
         operatorEdit = nil
-        // Read afresh: a check-in may have changed the rest of the row since.
-        guard var entry = userDatabase.find(callSign: edit.call) else { return }
-        (entry.firstName, entry.lastName) = entry.splitName
-        let text = edit.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard entry[keyPath: edit.field.entryKeyPath] != text else { return }
-        entry[keyPath: edit.field.entryKeyPath] = text
-        entry.name = .fullName(entry.firstName, entry.lastName)
         do {
+            // Read afresh: a check-in may have changed the rest of the row since.
+            guard var entry = try userDatabase.storedEntry(callSign: edit.call) else { return true }
+            (entry.firstName, entry.lastName) = entry.splitName
+            let text = edit.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard entry[keyPath: edit.field.entryKeyPath] != text else { return true }
+            entry[keyPath: edit.field.entryKeyPath] = text
+            entry.name = .fullName(entry.firstName, entry.lastName)
             try storeOperator(entry, isNew: false)
+            return true
         } catch {
             errorMessage = "Could not save \(edit.call): \(error.localizedDescription)"
+            return false
         }
     }
 

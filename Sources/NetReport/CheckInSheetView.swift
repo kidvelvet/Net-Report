@@ -243,7 +243,8 @@ private struct CheckInLine: View, Equatable {
     /// The active cell, when it is in this row.
     let focused: CheckInGrid.Cell?
 
-    // The same for as long as the grid is up, so not compared.
+    // The same for as long as the grid is up, so not compared. What these do
+    // depends only on what they are given and on the batch as it is by then.
     let batch: CheckInBatch
     let focus: FocusState<CheckInGrid.Cell?>.Binding
     let moveDown: (CheckInBatch.Row, CheckInBatch.Field?) -> Void
@@ -277,7 +278,7 @@ private struct CheckInLine: View, Equatable {
                 status(row)
             }
             .padding(.trailing, 4)
-            .cell(width: widths.callSign)
+            .frame(width: widths.callSign)
 
             ForEach(CheckInBatch.Field.allCases, id: \.self) { field in
                 let cell = CheckInGrid.Cell(row: row.id, field: field)
@@ -285,7 +286,7 @@ private struct CheckInLine: View, Equatable {
                          font: .system(size: size), isFocused: focused == cell, wraps: wraps, cell: cell, focus: focus,
                          type: { batch.type($0, in: field, of: row.id) }, submit: { moveDown(row, field) })
                     .equatable()
-                    .cell(width: widths[field])
+                    .frame(width: widths[field])
             }
 
             HStack(spacing: 6) {
@@ -304,7 +305,7 @@ private struct CheckInLine: View, Equatable {
         }
         .frame(minHeight: size + 13)
         .fixedSize(horizontal: false, vertical: true)
-        .overlay(alignment: .bottom) { Color(nsColor: .gridColor).frame(height: 1) }
+        .overlay { GridLines(at: widths.lines) }
         .background(number.isMultiple(of: 2) ? Color.primary.opacity(0.03) : .clear)
     }
 
@@ -376,20 +377,32 @@ private struct GridCell: View, Equatable {
 /// the width is shared out, most of it to the notes.
 struct GridWidths: Equatable {
     let nts, announcement, callSign, actions: CGFloat
+    /// Where the call sign and each column after it begin.
+    let lines: [CGFloat]
     private let fields: [CheckInBatch.Field: CGFloat]
 
     init(total: CGFloat, size: CGFloat, hasTicks: Bool) {
+        // Whole points, so that the lines between the columns stay sharp.
         let scale = size / 13
-        nts = hasTicks ? 40 * scale : 0
-        announcement = hasTicks ? 96 * scale : 0
-        callSign = 108 * scale
+        nts = hasTicks ? (40 * scale).rounded() : 0
+        announcement = hasTicks ? (96 * scale).rounded() : 0
+        callSign = (108 * scale).rounded()
         actions = 52
-        let state = 48 * scale
+        let state = (48 * scale).rounded()
         let shares: [CheckInBatch.Field: CGFloat] = [
             .firstName: 1.1, .nickname: 0.9, .lastName: 1.15, .city: 1.15, .county: 1.05, .notes: 2.2,
         ]
         let unit = max(total - nts - announcement - callSign - state - actions, 300) / shares.values.reduce(0, +)
-        fields = shares.mapValues { ($0 * unit).rounded(.down) }.merging([.state: state]) { $1 }
+        let fields = shares.mapValues { ($0 * unit).rounded(.down) }.merging([.state: state]) { $1 }
+        self.fields = fields
+
+        var edge = nts + announcement
+        var lines = [edge]
+        for width in [callSign] + CheckInBatch.Field.allCases.dropLast().map({ fields[$0] ?? 0 }) {
+            edge += width
+            lines.append(edge)
+        }
+        self.lines = lines
     }
 
     subscript(_ field: CheckInBatch.Field) -> CGFloat { fields[field] ?? 0 }
@@ -424,17 +437,30 @@ struct GridCellStyle: ViewModifier {
         content
             .textFieldStyle(.plain)
             .lineLimit(wraps ? 1...6 : 1...1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, wraps ? 5 : 0)
+            .padding(EdgeInsets(top: wraps ? 5 : 0, leading: 6, bottom: wraps ? 5 : 0, trailing: 6))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .overlay { if isFocused { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) } }
     }
 }
 
-extension View {
-    func cell(width: CGFloat) -> some View {
-        frame(width: width)
-            .overlay(alignment: .leading) { Color(nsColor: .gridColor).frame(width: 1) }
+/// The lines before each column of a row and beneath it, drawn as one shape:
+/// a view for every line was most of what a row was made of.
+struct GridLines: View {
+    let columns: [CGFloat]
+    init<S: Sequence>(at columns: S) where S.Element == CGFloat { self.columns = Array(columns) }
+
+    var body: some View {
+        Edges(columns: columns).fill(Color(nsColor: .gridColor)).allowsHitTesting(false)
+    }
+
+    private struct Edges: Shape {
+        let columns: [CGFloat]
+        func path(in row: CGRect) -> Path {
+            Path { path in
+                for x in columns { path.addRect(CGRect(x: x, y: 0, width: 1, height: row.height - 1)) }
+                path.addRect(CGRect(x: 0, y: row.height - 1, width: row.width, height: 1))
+            }
+        }
     }
 }

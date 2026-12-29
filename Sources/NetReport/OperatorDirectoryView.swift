@@ -29,6 +29,9 @@ struct OperatorGrid: View {
     let onDelete: (UserEntry) -> Void
 
     @FocusState private var focus: Cell?
+    /// Counts presses of Return. A text field holds on to the action it was
+    /// first given for that, so it only says so here, where the list is current.
+    @State private var returns = 0
     /// The call sign being looked up again, and what came of the last one.
     @State private var refreshing: String?
     @State private var problem: String?
@@ -50,20 +53,23 @@ struct OperatorGrid: View {
                 let widths = GridWidths(total: space.size.width, size: size, hasTicks: false)
                 VStack(spacing: 0) {
                     header(widths)
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(operators.enumerated()), id: \.element.id) { number, entry in
-                                OperatorLine(entry: entry, isShaded: !number.isMultiple(of: 2), widths: widths, size: size,
-                                             focused: focus?.call == entry.callSign ? focus : nil,
-                                             isRefreshing: refreshing == entry.callSign, canRefresh: refreshing == nil,
-                                             focus: $focus, moveDown: { _ = move(1) }, refresh: refresh,
-                                             onEdit: onEdit, onDelete: onDelete)
-                                    .equatable()
+                    ScrollViewReader { scroller in
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(operators.enumerated()), id: \.element.id) { number, entry in
+                                    OperatorLine(entry: entry, isShaded: !number.isMultiple(of: 2), widths: widths, size: size,
+                                                 focused: focus?.call == entry.callSign ? focus : nil,
+                                                 isRefreshing: refreshing == entry.callSign, canRefresh: refreshing == nil,
+                                                 focus: $focus, submit: { returns += 1 }, refresh: refresh,
+                                                 onEdit: onEdit, onDelete: onDelete)
+                                        .equatable()
+                                }
                             }
                         }
+                        .onKeyPress(.upArrow) { move(-1, scroller) }
+                        .onKeyPress(.downArrow) { move(1, scroller) }
+                        .onChange(of: returns) { _ = move(1, scroller) }
                     }
-                    .onKeyPress(.upArrow) { move(-1) }
-                    .onKeyPress(.downArrow) { move(1) }
                 }
             }
             .background(Color(nsColor: .textBackgroundColor))
@@ -89,10 +95,14 @@ struct OperatorGrid: View {
         Text(text).padding(.leading, 6).frame(width: width, alignment: .leading)
     }
 
-    private func move(_ step: Int) -> KeyPress.Result {
+    private func move(_ step: Int, _ scroller: ScrollViewProxy) -> KeyPress.Result {
         guard let focus, let i = operators.firstIndex(where: { $0.callSign == focus.call }),
               operators.indices.contains(i + step) else { return .ignored }
-        self.focus = Cell(call: operators[i + step].callSign, field: focus.field)
+        let next = Cell(call: operators[i + step].callSign, field: focus.field)
+        self.focus = next
+        // A row out of sight doesn't exist, so can't take the focus, until it is
+        // scrolled to.
+        scroller.scrollTo(next.call)
         return .handled
     }
 
@@ -117,9 +127,10 @@ private struct OperatorLine: View, Equatable {
     let isRefreshing: Bool
     let canRefresh: Bool
 
-    // Not compared: what these do doesn't depend on when they were made.
+    // Not compared, so these mustn't depend on what is in the list: a row that
+    // hasn't changed keeps the ones it was first given.
     let focus: FocusState<OperatorGrid.Cell?>.Binding
-    let moveDown: () -> Void
+    let submit: () -> Void
     let refresh: (String) -> Void
     let onEdit: (UserEntry) -> Void
     let onDelete: (UserEntry) -> Void
@@ -141,8 +152,8 @@ private struct OperatorLine: View, Equatable {
                 let cell = OperatorGrid.Cell(call: entry.callSign, field: field)
                 OperatorCell(entry: entry, field: field, size: size, isFocused: focused == cell)
                     .focused(focus, equals: cell)
-                    .onSubmit(moveDown)
-                    .cell(width: widths[field])
+                    .onSubmit(submit)
+                    .frame(width: widths[field])
             }
             HStack(spacing: 6) {
                 if isRefreshing {
@@ -160,7 +171,8 @@ private struct OperatorLine: View, Equatable {
         }
         .frame(minHeight: size + 13)
         .fixedSize(horizontal: false, vertical: true)
-        .overlay(alignment: .bottom) { Color(nsColor: .gridColor).frame(height: 1) }
+        // The call sign can't be edited, so isn't drawn as a cell.
+        .overlay { GridLines(at: widths.lines.dropFirst()) }
         .background(isShaded ? Color.primary.opacity(0.03) : .clear)
         .contextMenu {
             Button("Edit All Details…") { focus.wrappedValue = nil; onEdit(entry) }

@@ -1004,6 +1004,27 @@ final class NetSessionTests {
         #expect(stored("K7ABC", in: reopened)?.lastName == "Baker")
     }
 
+    /// As when a backup drive is unplugged: what was typed must survive.
+    @Test func operatorsThatCannotBeSavedAreNotLost() async throws {
+        let session = signedOut()
+        session.saveOperator(UserEntry(callSign: "K7DEF", name: "Dee Fox"))
+        session.additions.typeCallSign("K7NEW", of: session.additions.rows[0].id)
+        session.additions.type("Heard on 2m", in: .notes, of: session.additions.rows[0].id)
+        session.holdOperatorEdit("Bend", in: .city, of: "K7DEF")
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("users.sqlite"))
+
+        #expect(await session.saveAdditions()?.contains("Could not save") == true)
+        #expect(session.errorMessage == nil)                    // said beside the grid
+        #expect(session.additions.rows[0].notes == "Heard on 2m")
+        #expect(session.additions.waitingCount == 1)
+        #expect(!session.writeAdditions())
+
+        AppDelegate.session = session
+        defer { AppDelegate.session = nil }
+        #expect(AppDelegate().applicationShouldTerminate(.shared) == .terminateCancel)
+        #expect(session.errorMessage?.contains("Could not save K7DEF") == true)
+    }
+
     @Test func addingNeedsACallSign() async {
         let session = signedOut()
         session.additions.type("Bob", in: .firstName, of: session.additions.rows[0].id)

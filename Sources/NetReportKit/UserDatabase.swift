@@ -152,15 +152,24 @@ public final class UserDatabase: SQLiteStore {
 
     /// The stored operator for `callSign`, or nil when not known locally.
     public func find(callSign: String) -> UserEntry? {
-        guard let stmt = try? prepare("""
+        (try? storedEntry(callSign: callSign)) ?? nil
+    }
+
+    /// The same, but throws when the directory can't be read, for when that
+    /// mustn't be taken to mean the operator isn't in it.
+    public func storedEntry(callSign: String) throws -> UserEntry? {
+        let stmt = try prepare("""
             SELECT call_sign, name, first_name, last_name, nickname,
                    street, city, county, state, notes, updated_at
             FROM users WHERE call_sign = ?;
-            """) else { return nil }
+            """)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, Self.normalize(callSign))
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return entry(from: stmt)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:  return entry(from: stmt)
+        case SQLITE_DONE: return nil
+        default:          throw lastError()
+        }
     }
 
     public func allEntries() throws -> [UserEntry] {
