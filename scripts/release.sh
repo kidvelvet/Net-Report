@@ -221,13 +221,18 @@ ok "release created"
 # ---------------------------------------------------------------------------
 say "Verifying the published download"
 TMP="$(mktemp -d)"
-if curl -fsSL -o "$TMP/dl.dmg" \
-     "https://github.com/$REPO/releases/download/$TAG/NetReport-$VERSION.dmg"; then
-    DL_SHA="$(shasum -a 256 "$TMP/dl.dmg" | awk '{print $1}')"
+# Fetched with gh rather than curl, which can fail behind a TLS-inspecting proxy.
+if gh release download "$TAG" --pattern "$(basename "$DMG")" --dir "$TMP"; then
+    DL_SHA="$(shasum -a 256 "$TMP/$(basename "$DMG")" | awk '{print $1}')"
     if [ "$DL_SHA" = "$SHA" ]; then
         ok "downloaded image matches the published checksum"
     else
         warn "downloaded checksum $DL_SHA does not match $SHA — investigate before announcing"
+    fi
+    if gh release verify-asset "$TAG" "$TMP/$(basename "$DMG")" >/dev/null; then
+        ok "GitHub's signed record confirms the image belongs to $TAG"
+    else
+        warn "GitHub could not confirm the image — check: gh release verify-asset $TAG <file>"
     fi
 else
     warn "could not download the asset back (it may still be propagating)"

@@ -154,6 +154,7 @@ Net Report/
 │     └─ DatabaseManagerView.swift  Browse, edit, back up, erase both databases
 ├─ Tests/NetReportKitTests/ swift-testing unit tests for the core
 ├─ Tests/NetReportTests/    Tests of a net from start to report (fake QRZ, temp data)
+├─ Resources/AppIcon.icns   App icon, drawn by scripts/make-icon.swift
 └─ scripts/build-app.sh     Bundle + ad-hoc sign NetReport.app
 ```
 
