@@ -229,7 +229,14 @@ if gh release download "$TAG" --pattern "$(basename "$DMG")" --dir "$TMP"; then
     else
         warn "downloaded checksum $DL_SHA does not match $SHA — investigate before announcing"
     fi
-    if gh release verify-asset "$TAG" "$TMP/$(basename "$DMG")" >/dev/null; then
+    # GitHub signs its record of a release shortly after publishing, so give it a
+    # minute before calling a missing one a problem.
+    for wait in 5 10 15 30 0; do
+        ATTESTED=0
+        gh release verify-asset "$TAG" "$TMP/$(basename "$DMG")" >/dev/null 2>&1 && ATTESTED=1 && break
+        sleep "$wait"
+    done
+    if [ "$ATTESTED" = 1 ]; then
         ok "GitHub's signed record confirms the image belongs to $TAG"
     else
         warn "GitHub could not confirm the image — check: gh release verify-asset $TAG <file>"
